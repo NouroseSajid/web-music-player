@@ -1,0 +1,156 @@
+# music-web agent graph
+
+Quick map for another agent. This is the standalone Spring Boot music player in `music-web/`, deployed on `nourose@192.168.1.111:~/coding_projects/music-web` and managed by PM2 home `~/.pm2-musicbot` as `music-web`.
+
+## Runtime shape
+
+```mermaid
+flowchart LR
+  sub Browser
+    UI[index.html + app.js]
+    Audio[HTML audio element]
+    SSE[EventSource /api/events]
+  end
+
+  sub SpringBoot[music-web Spring Boot :8081]
+    API[ApiController /api/*]
+    SC[StreamController /api/stream/{id}]
+    EH[ApiExceptionHandler]
+    PS[PlayerService]
+    QS[QueueService]
+    CS[ControlService]
+    ES[EventService]
+    LS[LibraryService]
+    Cache[CacheService]
+    AS[AudioStreamService]
+    YTDLP[YtDlpAudioService]
+    YT[LavalinkSearchService]
+  end
+
+  sub Disk[data/]
+    Lib[data/library.json]
+    Music[data/music/* cached/uploaded]
+  end
+
+  sub External
+    Lavalink[Lavalink :2333]
+    YTWeb[YouTube/SoundCloud via yt-dlp]
+  end
+
+  UI -->|REST commands| API
+  UI -->|audio src| SC
+  SSE -->|SSE events| ES
+  API --> PS
+  API --> CS
+  API --> LS
+  API --> Cache
+  API --> YT
+  SC --> LS
+  SC --> AS
+  SC --> YTDLP
+  PS --> QS
+  PS --> LS
+  PS --> Cache
+  PS --> ES
+  CS --> ES
+  Cache --> LS
+  Cache --> YTDLP
+  LS --> Lib
+  LS --> Music
+  AS --> Music
+  YTDLP --> YTWeb
+  YT --> Lavalink
+```
+
+## Key invariants
+
+- **Server-authoritative playback clock**: `PlayerService` owns current track, position, buffering, playToken, seek, and natural advance. Browser sends commands and reports ended/seek/duration; server decides state. The client extrapolates position with `performance.now()` from the moment a state arrives, never the device wall clock, so clock skew cannot break sync. The clock keeps running for `IDLE_FREEZE_SECONDS` (120s) after the last tab disconnects, then freezes until someone reconnects.
+- **Master/slave control**: `ControlService` gates mutating endpoints via `ApiController.requireMaster()`. New clients are listeners. Owner key (`MASTER_KEY`) can claim instantly; request grants control immediately (UI confirms first). The master is **not auto-demoted** by default (`MASTER_AUTO_DEMOTE=false`) because mobile background throttling drops pings/SSE and would remove control mid-playback; anyone can request control and the owner key always reclaims. `EventService.drop()` only calls `disconnect` when no other emitter for that client remains, so an SSE reconnect cannot demote a live master.
+- **Cache-before-play**: `PlayerService.prepare()` calls `CacheService.ensureReady()` before making a track playable; on cache failure it falls back to live stream with `seekable=false`.
+- **Background prefetch**: after a track becomes ready (and on every enqueue), `PlayerService` prefetches next 5 queue tracks through `CacheService.prefetch()`. `CacheService` uses two single-thread executors: playback-critical downloads never wait behind the paced background queue (background starts are ~8s apart; a background download needed by playback is promoted to the urgent executor).
+- **Library refresh**: cache work changes `data/library.json` without a player event, so the master tab polls `/api/library` every 10s while visible and re-renders only when the signature changes.
+- **Mobile tab shell**: phones show one of three views at a time (`Player`, `Queue`, `Library`) with a fixed bottom bar. The queue list is the only scrolling region in the Queue tab; the current song is pinned above it. A mini player appears above the tab bar while browsing Queue/Library. On desktop all views are laid out together and the queue is a sticky, internally scrolling column.
+- **Queue management**: `POST /api/queue/clear` clears waiting songs without stopping the current track (`PlayerService.clearQueue`). Rows expose Play now / Remove to the master only.
+- **Collapsible long lists**: playlist tracks live inside `<details>` (`Show N songs`) and the opened list is capped/scrollable; the downloaded-songs list has a client-side filter. This keeps long playlists from turning the library into an endless page.
+- **Media Session**: the client sets `navigator.mediaSession` metadata/playbackState and action handlers, and keeps the previous audio source loaded while the next track prepares, so the OS media notification survives track switches and background play.
+- **SSE**: `EventService` publishes `state` and personalized `control` events to each connected client. `/api/events?clientId=...` also calls `control.ping()` on reconnect. Errors are normalized to `{"error": "..."}` by `ApiExceptionHandler` (including `ResponseStatusException`).
+
+## Important files
+
+| File | Responsibility |
+|---|---|
+| `src/main/resources/static/index.html` | UI shell: tabbed Player/Queue/Library, sync offset, add/search, playlists, downloaded songs, mini player, owner-key dialog. |
+| `src/main/resources/static/app.js` | Client state, view switching, SSE handling, role UI, sync offset, audio element control, master event guards, forms/buttons. |
+| `src/main/resources/static/styles.css` | Mobile-first tabbed layout, internal list scrolling, desktop grid. |
+| `src/main/java/.../web/ApiController.java` | REST API. Mutating player/library endpoints require master; admin endpoints require `X-Admin-Token`. |
+| `src/main/java/.../web/StreamController.java` | Serves `/api/stream/{trackId}`. Prefers cached/local file via `AudioStreamService`; falls back to live yt-dlp stream. |
+| `src/main/java/.../service/PlayerService.java` | Playback state machine, queue advancement, server tick, preparation, prefetch next 5. |
+| `src/main/java/.../service/QueueService.java` | Priority/normal two-queue; `peek(n)` used for prefetch. |
+| `src/main/java/.../service/ControlService.java` | Master/slave registry, key claim, instant request, disconnect grace, personalized snapshots. |
+| `src/main/java/.../service/EventService.java` | SSE emitters, state/control publish, heartbeat. |
+| `src/main/java/.../service/CacheService.java` | Background download queue, `ensureReady`, paced `prefetch`, retry, cache threshold after natural finish. |
+| `src/main/java/.../service/LibraryService.java` | `data/library.json` persistence, tracks/playlists, upload/import/search result ingestion, cache file management. |
+| `src/main/java/.../service/AudioStreamService.java` | Byte-range/local file streaming with correct content type/length. |
+| `src/main/java/.../service/YtDlpAudioService.java` | yt-dlp download/stream integration. |
+| `src/main/java/.../service/LavalinkSearchService.java` | YouTube/SoundCloud search via Lavalink. |
+| `src/main/java/.../model/*` | `Track`, `PlayerState`, `ControlState`, `QueueEntry`, `Playlist`, `LibrarySnapshot`, etc. |
+
+## Main API flow
+
+```mermaid
+sequenceDiagram
+  participant B as Browser (master)
+  participant A as ApiController
+  participant P as PlayerService
+  participant C as CacheService
+  participant E as EventService
+  participant S as StreamController
+
+  B->>A: POST /api/play-now {clientId, trackId}
+  A->>A: requireMaster(clientId)
+  A->>P: playNow(track)
+  P->>E: publish(buffering state)
+  P->>C: ensureReady(track)
+  C-->>P: cached/fallback ready
+  P->>C: prefetch(next 5 queue tracks)
+  P->>E: publish(playing, playToken, seekable)
+  E-->>B: SSE state
+  B->>S: GET /api/stream/{id}
+  S-->>B: audio bytes (seekable if cached/local)
+  B->>A: POST /api/player/finished {clientId, token}
+  A->>P: finished(token)
+  P->>P: record play, advance queue, prepare next
+```
+
+## Config / env
+
+Server reads `web.env` via `ecosystem.config.cjs` and Spring properties:
+
+- `MASTER_KEY` - owner key for instant master claim.
+- `ADMIN_TOKEN` - admin page/API token (`X-Admin-Token`).
+- `LAVALINK_PASSWORD`, `YTDLP_PATH`, `FFMPEG_PATH`.
+- `MASTER_GRACE_SECONDS` - disconnected master grace, default 10.
+- `CLOCK_TICK_MS` - player clock tick, default 500ms in properties.
+- `musicweb.cache-threshold` - natural-finish caching threshold.
+
+## Deploy
+
+```bash
+scp -P 9988 -i C:\Users\Nourose\.ssh\id_ed25519_music_server -r music-web/src music-web/pom.xml music-web/README.md nourose@192.168.1.111:~/coding_projects/music-web/
+ssh -p 9988 -i C:\Users\Nourose\.ssh\id_ed25519_music_server nourose@192.168.1.111 \
+  'cd ~/coding_projects/music-web && JAVA_HOME=/usr/lib/jvm/java-21-openjdk ~/tools/apache-maven-3.9.9/bin/mvn -B -q clean package && export PM2_HOME=/home/nourose/.pm2-musicbot && pm2 restart music-web --update-env'
+```
+
+## Known gotchas
+
+- Browser master can emit `pause` during track switches and at natural end; client ignores pause/play when switching/buffering/near-end/not-current track. This was the "only advances once" bug.
+- Mobile background throttling drops SSE and pings; the master is kept (no auto-demote) and the clock keeps running for `IDLE_FREEZE_SECONDS`, so locking the screen does not stop the station.
+- Prefetch is paced: smoother, but a burst of uncached tracks is not instant. Playback-critical downloads bypass the background queue.
+- Cache eviction exists (`musicweb.cache-max-mb` / `CACHE_MAX_MB`, default 0 = off; `CacheService.evictIfNeeded`). Download progress: `CacheService` keeps in-memory percentages parsed from `yt-dlp --newline` stdout, exposed at `GET /api/cache/progress`; master UI polls it every 1.5 s while tracks are `QUEUED`, updates badges in place (`data-progress-for`), and shows per-playlist "Downloading x of y" text. Playlist Download uses `LibraryService.markCacheQueuedAll` (one save). Playlist import uses `LibraryService.importTracksIntoPlaylist` (one save for the whole import).
+- Sync is human-close; manual per-device offset exists in localStorage. `performance.now()` removes device clock skew but not audio output latency (Bluetooth).
+- `/api/config` exposes `cacheThreshold`, `searchLimit`, `masterKeyConfigured`.
+- Custom controls are only Skip and Stop; play/pause uses the native media controls / Media Session. Stop clears the queue after a confirm dialog.
+- `styles.css` and `app.js` are linked with `?v=N` in `index.html` because Cloudflare caches them for up to four hours. Bump `N` on every frontend deploy or users can keep the old UI after a hard refresh.
+- Search results are previews only (`LibraryService.previewTracks`, in-memory, capped at 200); they are persisted by `ensurePersisted()` only when played/queued/added to a playlist.
+- `ecosystem.config.cjs` defines only `music-web`; the tunnel is the separate systemd service. Use `./restart.sh` (re-reads `web.env` via `pm2 startOrReload ecosystem.config.cjs --update-env`).
+- `ADMIN_TOKEN` has no default; admin endpoints return 401 when it is not configured.

@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0d0f14">
+  <title>Music Web</title>
+  <link rel="stylesheet" href="/styles.css?v=20">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Music Web</h1>
+    <span id="conn-dot" class="conn-dot" title="Connecting…" role="img"></span>
+  </div>
+  <div class="header-actions">
+    <span id="role-chip" class="role-chip" aria-live="polite">Connecting…</span>
+    <button id="key-btn" type="button" class="small secondary">Owner key</button>
+  </div>
+</header>
+
+<main class="grid">
+  <section class="panel player-panel view active" data-view="player" id="view-player">
+    <div class="now-card">
+      <div class="now-label">Now playing</div>
+      <div class="now-main">
+        <img id="now-art" class="now-art" alt="" hidden loading="lazy" referrerpolicy="no-referrer">
+        <div class="now-meta">
+          <div id="now-title" class="now-title" aria-live="polite">Nothing playing</div>
+          <div id="now-artist" class="muted"></div>
+          <div id="now-badges" class="badges"></div>
+        </div>
+      </div>
+      <div id="preparing" class="badge" hidden>Preparing audio…</div>
+      <div class="progress" role="presentation"><div id="progress-bar"></div></div>
+      <div class="time-row muted small"><span id="time-current">0:00</span><span id="time-total">0:00</span></div>
+      <audio id="audio" preload="metadata"></audio>
+      <audio id="audio-next" preload="metadata"></audio>
+      <div class="row volume-row">
+        <label class="muted small" for="volume" title="Only affects this device">Volume (this device)</label>
+        <input type="range" id="volume" min="0" max="1" step="0.05" value="1" aria-label="Volume on this device">
+        <label class="muted small master-only" for="crossfade" hidden>Crossfade</label>
+        <select id="crossfade" class="master-only" aria-label="Crossfade length" hidden>
+          <option value="0">Off</option>
+          <option value="5">5s</option>
+          <option value="6">6s</option>
+          <option value="8">8s</option>
+          <option value="12">12s</option>
+        </select>
+      </div>
+      <button id="listen-btn" type="button" hidden>Tap to listen</button>
+
+      <div class="row controls master-only" id="player-controls" hidden>
+        <button id="skip-btn" type="button" class="secondary">Skip</button>
+        <button id="stop-btn" type="button" class="danger">Stop</button>
+      </div>
+
+      <div id="next-up" class="next-up"></div>
+
+      <div id="slave-box" class="slave-box" hidden>
+        <p id="slave-note" class="muted small">Listening mode — only the master can change the music.</p>
+        <button id="request-control-btn" type="button" class="secondary">Request control</button>
+      </div>
+    </div>
+
+    <details id="sync-control" class="sync-control" hidden>
+      <summary class="sync-head">
+        <span>Sync offset</span>
+        <span id="sync-offset-value" class="sync-value">0.0s</span>
+      </summary>
+      <div class="row sync-row">
+        <button id="sync-minus-1" type="button" class="small secondary">-1s</button>
+        <button id="sync-minus" type="button" class="small secondary">-0.1s</button>
+        <button id="sync-plus" type="button" class="small secondary">+0.1s</button>
+        <button id="sync-plus-1" type="button" class="small secondary">+1s</button>
+        <button id="sync-reset" type="button" class="small secondary">Reset</button>
+        <button id="sync-now" type="button" class="small secondary">Resync</button>
+      </div>
+      <div class="muted small">If you hear audio early/late, nudge until it matches.</div>
+    </details>
+
+    <p class="muted small tab-note">Keep this tab open. The Wake Lock and live event stream keep mobile browsers from freezing it.</p>
+  </section>
+
+  <section class="panel queue-panel view" data-view="queue" id="view-queue">
+    <div class="section-head">
+      <div>
+        <h2>Up next</h2>
+        <div id="queue-count" class="muted small" aria-live="polite"></div>
+      </div>
+      <div class="section-actions">
+        <button id="queue-save-playlist" type="button" class="small secondary master-only" hidden>Save as playlist</button>
+        <button id="queue-clear" type="button" class="small danger master-only" hidden>Clear</button>
+      </div>
+    </div>
+    <div id="queue-now" class="queue-now" hidden></div>
+    <div id="queue" class="list scroll queue-list"></div>
+  </section>
+
+  <section class="panel library-panel view master-only" data-view="library" id="view-library" hidden>
+    <h2>Add music</h2>
+    <form id="search-form" class="row">
+      <input type="text" id="search-query" placeholder="YouTube search or link" aria-label="YouTube search or link" required>
+      <select id="search-source" aria-label="Search source">
+        <option value="YOUTUBE">YouTube</option>
+        <option value="SOUNDCLOUD">SoundCloud</option>
+      </select>
+      <button id="search-btn" type="submit">Search</button>
+    </form>
+    <form id="upload-form" class="row">
+      <input type="file" id="upload-file" accept="audio/*" aria-label="Audio file to upload" required>
+      <button id="upload-btn" type="submit" class="secondary">Upload</button>
+    </form>
+
+    <div id="search-summary" class="row search-summary" hidden>
+      <span id="search-count" class="muted small"></span>
+      <button id="search-clear" type="button" class="small secondary">Clear results</button>
+    </div>
+    <div id="search-results" class="list scroll"></div>
+
+    <h2>Playlists</h2>
+    <form id="playlist-form" class="row">
+      <input type="text" id="playlist-name" placeholder="New playlist name" aria-label="New playlist name" required>
+      <button id="playlist-create-btn" type="submit">Create</button>
+    </form>
+    <form id="import-form" class="row">
+      <input type="text" id="import-query" placeholder="YouTube playlist link" aria-label="YouTube playlist link" required>
+      <select id="import-playlist" aria-label="Playlist to import into"></select>
+      <select id="import-source" aria-label="Import source">
+        <option value="YOUTUBE">YouTube</option>
+        <option value="SOUNDCLOUD">SoundCloud</option>
+      </select>
+      <button id="import-btn" type="submit">Import</button>
+    </form>
+    <div id="playlists" class="playlists"></div>
+
+    <h2>Downloaded songs</h2>
+    <input type="text" id="library-filter" placeholder="Filter downloaded songs" aria-label="Filter downloaded songs">
+    <div id="library-count" class="muted small"></div>
+    <div id="library" class="list scroll"></div>
+  </section>
+</main>
+
+<nav class="tabbar" role="tablist" aria-label="Sections">
+  <button id="player-tab" class="tab active" type="button" role="tab" data-view="player" aria-selected="true" aria-controls="view-player">Player</button>
+  <button id="queue-tab" class="tab" type="button" role="tab" data-view="queue" aria-selected="false" aria-controls="view-queue">
+    Queue <span id="queue-badge" class="tab-badge" hidden>0</span>
+  </button>
+  <button id="library-tab" class="tab master-only" type="button" role="tab" data-view="library" aria-selected="false" aria-controls="view-library" hidden>Library</button>
+</nav>
+
+<div id="mini-player" class="mini-player" hidden>
+  <button id="mini-open" type="button" class="mini-open" aria-label="Open the player">
+    <img id="mini-art" class="mini-art" alt="" hidden loading="lazy" referrerpolicy="no-referrer">
+    <span class="mini-text">
+      <span id="mini-title" class="mini-title">Nothing playing</span>
+      <span id="mini-artist" class="mini-artist"></span>
+    </span>
+    <span class="mini-progress" aria-hidden="true"><span id="mini-progress-bar"></span></span>
+  </button>
+  <button id="mini-listen" type="button" class="small" hidden>Tap to listen</button>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<dialog id="playlist-save-dialog">
+  <form id="playlist-save-form" method="dialog">
+    <h2>Save queue</h2>
+    <label>
+      New playlist name
+      <input type="text" id="playlist-save-name" maxlength="80" autocomplete="off" placeholder="e.g. Road trip">
+    </label>
+    <p class="muted small">or add the waiting queue to an existing playlist</p>
+    <label>
+      Existing playlist
+      <select id="playlist-save-target">
+        <option value="">Choose a playlist…</option>
+      </select>
+    </label>
+    <p id="playlist-save-message" class="muted small"></p>
+    <div class="row">
+      <button id="playlist-save-confirm" type="submit">Save</button>
+      <button id="playlist-save-cancel" type="button" class="secondary">Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirm-dialog">
+  <form id="confirm-form" method="dialog">
+    <p id="confirm-message"></p>
+    <div class="row">
+      <button id="confirm-yes" type="button" class="danger">Confirm</button>
+      <button id="confirm-no" type="button" class="secondary">Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="key-dialog">
+  <form id="key-form" method="dialog">
+    <h2>Owner access</h2>
+    <p class="muted small">Enter the owner key to control the station from any device. It stays in this browser only.</p>
+    <label>
+      Device name
+      <input type="text" id="device-name" maxlength="40" autocomplete="off">
+    </label>
+    <label>
+      Owner key
+      <input type="password" id="master-key" autocomplete="off">
+    </label>
+    <p id="key-message" class="muted small"></p>
+    <div class="row">
+      <button id="key-save" type="submit">Save &amp; take control</button>
+      <button id="key-release" type="button" class="secondary" hidden>Release control</button>
+      <button id="key-clear" type="button" class="secondary">Forget key</button>
+      <button id="key-close" type="button" class="secondary">Close</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/app.js?v=27"></script>
+</body>
+</html>

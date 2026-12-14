@@ -1,0 +1,1525 @@
+const audio = document.getElementById('audio');
+const audioNext = document.getElementById('audio-next');
+
+const CLIENT_KEY = 'musicweb-client-id';
+const MASTER_KEY_KEY = 'musicweb-master-key';
+const DEVICE_KEY = 'musicweb-device-name';
+const SYNC_OFFSET_KEY = 'musicweb-sync-offset-ms';
+const VOLUME_KEY = 'musicweb-volume';
+const CROSSFADE_KEY = 'musicweb-crossfade-seconds';
+
+function storedOr(key, fallback) {
+  try { return localStorage.getItem(key) || fallback; } catch (_) { return fallback; }
+}
+function store(key, value) {
+  try { localStorage.setItem(key, value); } catch (_) { /* private mode */ }
+}
+function forget(key) {
+  try { localStorage.removeItem(key); } catch (_) { /* private mode */ }
+}
+function newId() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return 'c-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+let clientId = storedOr(CLIENT_KEY, '');
+if (!clientId) { clientId = newId(); store(CLIENT_KEY, clientId); }
+let masterKey = storedOr(MASTER_KEY_KEY, '');
+let deviceName = storedOr(DEVICE_KEY, '');
+let syncOffsetMs = Number(storedOr(SYNC_OFFSET_KEY, '0'));
+if (!Number.isFinite(syncOffsetMs)) syncOffsetMs = 0;
+
+function defaultDeviceName() {
+  const ua = navigator.userAgent;
+  const kind = /iPhone/.test(ua) ? 'iPhone'
+    : /iPad/.test(ua) ? 'iPad'
+    : /Android/.test(ua) ? 'Android'
+    : /Windows/.test(ua) ? 'Windows'
+    : /Macintosh|Mac OS/.test(ua) ? 'Mac'
+    : /Linux/.test(ua) ? 'Linux'
+    : 'Device';
+  return `${kind} ${clientId.slice(-4)}`;
+}
+if (!deviceName) { deviceName = defaultDeviceName(); store(DEVICE_KEY, deviceName); }
+
+let library = { tracks: [], playlists: [] };
+let downloadProgress = {};
+let state = { current: null, playing: false, playToken: null, queue: [],
+  positionMillis: 0, durationMillis: 0, updatedAt: Date.now(), buffering: false, seekable: false };
+let control = { role: 'SLAVE', serverNow: Date.now(), keyConfigured: false };
+let loadedAudioId = null;
+let suppressAudioEvents = false;
+let switchingTrack = false;
+let needPositionFix = false;
+let wakeLock = null;
+let listenBlocked = false;
+let localPaused = false;
+let playAttemptAt = 0;
+/** Timestamp of the most recent pause (API or native). Prevents tryPlay()
+ * from immediately fighting a pause the user just issued. */
+let lastPauseAt = 0;
+// Position is extrapolated from a monotonic clock, not wall-clock time, so a
+// device with a wrong system clock still syncs to the server correctly.
+let stateReceivedAt = performance.now();
+let librarySignature = '';
+let headerSignature = '';
+let queueSignature = null;
+let mediaSessionTrackId = null;
+let activeView = 'player';
+let libraryFilterTimer = null;
+const openPlaylists = new Set();
+
+let crossfadeSeconds = Number(storedOr(CROSSFADE_KEY, '6'));
+if (![0, 5, 6, 8, 12].includes(crossfadeSeconds)) crossfadeSeconds = 6;
+let activeAudio = audio;
+let fadeAudio = audioNext;
+let fadeRaf = null;
+let fadeTrackId = null; // track id currently fading in on fadeAudio
+let userVolume = 1;
+
+const VIEWS = ['player', 'queue', 'library'];
+const qs = id => document.getElementById(id);
+const isMaster = () => control.role === 'MASTER';
+
+/** Switches the mobile tab. On desktop every panel is visible, so this is a no-op. */
+function showView(name) {
+  if (!VIEWS.includes(name)) name = 'player';
+  if (name === 'library' && !isMaster()) name = 'queue';
+  activeView = name;
+
+  document.querySelectorAll('.panel.view').forEach(panel => {
+    panel.classList.toggle('active', panel.dataset.view === name);
+  });
+  document.querySelectorAll('.tabbar .tab').forEach(tab => {
+    const on = tab.dataset.view === name;
+    tab.classList.toggle('active', on);
+    tab.setAttribute('aria-selected', on ? 'true' : 'false');
+    tab.tabIndex = on ? 0 : -1;
+  });
+
+  updateMiniPlayer();
+  if (name === 'library' && isMaster()) refreshLibraryIfChanged();
+}
+
+/** Shows the compact player strip when the user is browsing another tab. */
+function updateMiniPlayer() {
+  const node = qs('mini-player');
+  if (!node) return;
+  const track = state.current;
+  const show = !!track && activeView !== 'player';
+  node.hidden = !show;
+  if (!show) return;
+
+  qs('mini-title').textContent = track.title || 'Untitled';
+  qs('mini-artist').textContent = track.artist || '';
+  const art = qs('mini-art');
+  if (art) {
+    if (track.artworkUrl) { art.src = track.artworkUrl; art.hidden = false; }
+    else { art.removeAttribute('src'); art.hidden = true; }
+  }
+  const duration = Number.isFinite(audioForCurrent().duration) && audioForCurrent().duration > 0
+    ? audioForCurrent().duration * 1000 : (state.durationMillis || 0);
+  const position = loadedAudioId && Number.isFinite(audioForCurrent().currentTime)
+    ? audioForCurrent().currentTime * 1000 : serverPosition();
+  const pct = duration > 0 ? Math.min(100, Math.max(0, (position / duration) * 100)) : 0;
+  const bar = qs('mini-progress-bar');
+  if (bar) bar.style.width = `${pct}%`;
+}
+
+function setListenPrompt(visible) {
+  listenBlocked = visible;
+  const main = qs('listen-btn');
+  const mini = qs('mini-listen');
+  if (main) main.hidden = !visible;
+  if (mini) mini.hidden = !visible;
+}
+
+/**
+ * Derives the "Tap to listen" prompt from real playback state instead of only
+ * from a rejected play() promise. A newly joined listener (or a tab whose
+ * autoplay was silently blocked) therefore always gets the prompt while the
+ * station is playing and its own audio is paused.
+ */
+function updateListenPrompt() {
+  const el = audioForCurrent();
+  const blocked = !!state.playing && !state.buffering && !!state.current && !!state.playToken
+    && !localPaused && el.paused;
+  setListenPrompt(blocked);
+}
+
+function setConnected(online) {
+  const dot = qs('conn-dot');
+  if (!dot) return;
+  dot.classList.toggle('online', online);
+  dot.title = online ? 'Live' : 'Reconnecting…';
+  dot.setAttribute('aria-label', dot.title);
+}
+
+let toastTimer = null;
+function toast(message) {
+  const node = qs('toast');
+  if (!node) return;
+  node.textContent = message;
+  node.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { node.hidden = true; }, 4500);
+}
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined && text !== null) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function button(label, handler, className = 'small secondary') {
+  const node = el('button', label, className);
+  node.type = 'button';
+  node.addEventListener('click', handler);
+  return node;
+}
+
+function errorMessage(text, fallback) {
+  if (!text) return fallback;
+  try {
+    const data = JSON.parse(text);
+    if (data && typeof data.error === 'string' && data.error) return data.error;
+    if (data && typeof data.message === 'string' && data.message) return data.message;
+  } catch (_) { /* not JSON */ }
+  return text.length > 300 ? fallback : text;
+}
+
+async function api(path, params = {}, method = 'POST') {
+  const values = new URLSearchParams(params);
+  // Servlet containers do not reliably parse form bodies on DELETE/GET.
+  const usesBody = method === 'POST' || method === 'PUT' || method === 'PATCH';
+  const url = usesBody ? path : `${path}?${values.toString()}`;
+  const response = await fetch(url, { method, body: usesBody ? values : undefined });
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(errorMessage(text, response.statusText || `Request failed (${response.status}).`));
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+/** Disables a button and shows a label while an async action is running. */
+async function withBusy(node, busyLabel, task) {
+  if (!node || node.disabled) return undefined;
+  const original = node.textContent;
+  node.disabled = true;
+  node.textContent = busyLabel;
+  try {
+    return await task();
+  } finally {
+    node.disabled = false;
+    node.textContent = original;
+  }
+}
+
+function askConfirm(message, yesLabel = 'Confirm') {
+  const dialog = qs('confirm-dialog');
+  const msg = qs('confirm-message');
+  const yes = qs('confirm-yes');
+  const no = qs('confirm-no');
+  if (!dialog || !dialog.showModal) return Promise.resolve(confirm(message));
+  msg.textContent = message;
+  yes.textContent = yesLabel;
+  return new Promise(resolve => {
+    let onCancel;
+    const cleanup = result => {
+      if (onCancel) dialog.removeEventListener('cancel', onCancel);
+      if (dialog.open) dialog.close();
+      resolve(result);
+    };
+    onCancel = e => { e.preventDefault(); cleanup(false); };
+    yes.onclick = () => cleanup(true);
+    no.onclick = () => cleanup(false);
+    dialog.addEventListener('cancel', onCancel);
+    dialog.showModal();
+  });
+}
+
+function librarySignatureOf(lib) {
+  const tracks = lib.tracks
+    .map(t => `${t.id}:${t.cacheStatus || ''}:${t.cachedFileName || ''}:${t.playCount || 0}`)
+    .join('|');
+  const playlists = lib.playlists.map(p => `${p.id}:${p.name}:${p.trackIds.join(',')}`).join('|');
+  return `${tracks}#${playlists}`;
+}
+
+async function loadLibrary() {
+  library = await api('/api/library', {}, 'GET');
+  librarySignature = librarySignatureOf(library);
+  renderLibrary();
+  renderPlaylists();
+}
+
+/**
+ * Background cache work changes the library server-side without any player
+ * event, so masters poll quietly and only re-render when something changed.
+ */
+async function refreshLibraryIfChanged() {
+  if (!isMaster() || document.visibilityState !== 'visible') return;
+  try {
+    const next = await api('/api/library', {}, 'GET');
+    const signature = librarySignatureOf(next);
+    if (signature === librarySignature) return;
+    library = next;
+    librarySignature = signature;
+    renderLibrary();
+    renderPlaylists();
+  } catch (_) { /* transient; the next poll will retry */ }
+}
+
+/**
+ * Polls active download percentages while something is queued/downloading.
+ * Updates the per-track badges in place instead of re-rendering the library.
+ */
+async function refreshDownloadProgress(force) {
+  if (!isMaster() || document.visibilityState !== 'visible') return;
+  const queued = library.tracks.some(t => (t.cacheStatus || '').toUpperCase() === 'QUEUED');
+  const active = Object.keys(downloadProgress).length > 0;
+  if (!force && !queued && !active) return;
+  try {
+    const next = (await api('/api/cache/progress', {}, 'GET')) || {};
+    const previous = downloadProgress;
+    downloadProgress = next;
+    let finishedOne = false;
+    for (const id of Object.keys(previous)) {
+      if (!(id in next)) { finishedOne = true; break; }
+    }
+    document.querySelectorAll('[data-progress-for]').forEach(node => {
+      applyProgressLabel(node, node.dataset.progressFor);
+    });
+    renderPlaylistProgress();
+    if (finishedOne) refreshLibraryIfChanged();
+  } catch (_) { /* transient; the next poll will retry */ }
+}
+
+// ---- Role UI --------------------------------------------------------------
+
+function applyControl(next) {
+  const wasMaster = isMaster();
+  control = next || control;
+  const master = isMaster();
+
+  document.querySelectorAll('.master-only').forEach(node => { node.hidden = !master; });
+  const slaveBox = qs('slave-box');
+  if (slaveBox) slaveBox.hidden = master;
+  else qs('request-control-btn').hidden = master;
+  const sync = qs('sync-control');
+  if (sync) sync.hidden = master;
+  qs('key-release').hidden = !master;
+  // Only the master gets native controls; listeners follow the station and
+  // must not be able to pause it (or their own device).
+  audio.controls = isMaster();
+  // Role changes alter which queue actions exist, so force a re-render.
+  queueSignature = null;
+
+  const chip = qs('role-chip');
+  chip.textContent = master
+    ? 'Master'
+    : (control.masterLabel ? `Listening · ${control.masterLabel}` : 'Listening');
+  chip.className = 'role-chip' + (master ? ' master' : '');
+
+  if (!master && activeView === 'library') activeView = 'queue';
+  showView(activeView);
+  renderPlayer();
+  // Library is only visible to the master; avoid refetching it on every
+  // control event caused by other devices reconnecting.
+  if (master && !wasMaster) loadLibrary().catch(console.error);
+}
+
+async function register() {
+  const result = await api('/api/session/register', {
+    clientId, label: deviceName || 'This device', key: masterKey
+  });
+  applyControl(result);
+}
+
+// ---- Rendering ------------------------------------------------------------
+
+function sourceLabel(track) {
+  if (track.sourceType === 'LOCAL') return 'Local upload';
+  if (track.cachedFileName) return 'Downloaded';
+  if (track.sourceType === 'YOUTUBE') return 'YouTube';
+  if (track.sourceType === 'SOUNDCLOUD') return 'SoundCloud';
+  return track.sourceType || 'Remote';
+}
+
+function cacheLabel(status) {
+  switch ((status || '').toUpperCase()) {
+    case 'READY': return 'Ready offline';
+    case 'QUEUED': return 'Queued…';
+    case 'FAILED': return 'Download failed';
+    case 'LINKED': return 'Matched local file';
+    default: return null;
+  }
+}
+
+function applyProgressLabel(node, trackId) {
+  const pct = downloadProgress[trackId];
+  node.textContent = Number.isFinite(pct) ? `Downloading… ${pct}%` : 'Queued…';
+}
+
+function playlistProgressText(playlist) {
+  const ids = new Set(playlist.trackIds);
+  const tracks = library.tracks.filter(t => ids.has(t.id));
+  const queued = tracks.filter(t => (t.cacheStatus || '').toUpperCase() === 'QUEUED');
+  if (!queued.length) return '';
+  const known = queued.map(t => downloadProgress[t.id]).filter(Number.isFinite);
+  const avg = known.length ? ` · ${Math.round(known.reduce((a, b) => a + b, 0) / known.length)}%` : '';
+  return `Downloading ${queued.length} of ${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'}…${avg}`;
+}
+
+function renderPlaylistProgress() {
+  document.querySelectorAll('[data-playlist-progress]').forEach(node => {
+    const playlist = library.playlists.find(p => p.id === node.dataset.playlistProgress);
+    node.textContent = playlist ? playlistProgressText(playlist) : '';
+    node.hidden = !node.textContent;
+  });
+}
+
+function badgesFor(track) {
+  const wrap = el('div', null, 'badges');
+  wrap.append(el('span', sourceLabel(track), track.cachedFileName ? 'badge cached' : 'badge'));
+  wrap.append(el('span', `Plays: ${track.playCount}`, 'badge'));
+  const cache = cacheLabel(track.cacheStatus);
+  if (cache) {
+    const badge = el('span', cache, track.cacheStatus === 'FAILED' ? 'badge failed' : 'badge');
+    if ((track.cacheStatus || '').toUpperCase() === 'QUEUED') {
+      badge.dataset.progressFor = track.id;
+      applyProgressLabel(badge, track.id);
+    }
+    wrap.append(badge);
+  }
+  return wrap;
+}
+
+function command(label, path, params = {}, className = 'small secondary') {
+  return button(label, () => {
+    api(path, { clientId, ...params }).catch(error => toast(error.message));
+  }, className);
+}
+
+function trackRow(track, options = {}) {
+  const row = el('div', null, 'item');
+  const meta = el('div', null, 'meta');
+  meta.append(el('div', track.title || 'Untitled', 'title'));
+  meta.append(el('div', track.artist || '', 'muted small'));
+  meta.append(badgesFor(track));
+
+  if (options.playlistId) {
+    const actions = el('div', null, 'row');
+    const move = el('div', null, 'move-group');
+    const upBtn = button('↑', () => {
+      api(`/api/playlists/${options.playlistId}/move`,
+        { clientId, fromIndex: options.index, toIndex: options.index - 1 })
+        .then(() => loadLibrary()).catch(error => toast(error.message));
+    }, 'small secondary');
+    const downBtn = button('↓', () => {
+      api(`/api/playlists/${options.playlistId}/move`,
+        { clientId, fromIndex: options.index, toIndex: options.index + 1 })
+        .then(() => loadLibrary()).catch(error => toast(error.message));
+    }, 'small secondary');
+    upBtn.disabled = options.index === 0;
+    downBtn.disabled = options.index >= options.total - 1;
+    upBtn.title = 'Move up';
+    downBtn.title = 'Move down';
+    upBtn.setAttribute('aria-label', `Move ${track.title || 'this song'} up`);
+    downBtn.setAttribute('aria-label', `Move ${track.title || 'this song'} down`);
+    move.append(upBtn, downBtn);
+    actions.append(move);
+
+    actions.append(command('Play', '/api/play-now', { trackId: track.id }));
+    actions.append(command('Next', '/api/queue', { trackId: track.id, mode: 'NEXT' }));
+    actions.append(button('Remove', async () => {
+      try {
+        await api(`/api/playlists/${options.playlistId}/tracks/${track.id}`, { clientId }, 'DELETE');
+        await loadLibrary();
+      } catch (error) {
+        toast(error.message);
+      }
+    }, 'small danger'));
+    row.append(meta, actions);
+    return row;
+  }
+
+  const actions = el('div', null, 'row');
+  actions.append(command('Play', '/api/play-now', { trackId: track.id }));
+  actions.append(command('Next', '/api/queue', { trackId: track.id, mode: 'NEXT' }));
+  actions.append(command('After', '/api/queue', { trackId: track.id, mode: 'AFTER' }));
+  actions.append(command('Queue', '/api/queue', { trackId: track.id, mode: 'NORMAL' }));
+
+  if (library.playlists.length) {
+    const select = el('select', null, 'small');
+    select.append(el('option', 'Add to playlist…'));
+    select.firstChild.value = '';
+    for (const playlist of library.playlists) {
+      const option = el('option', playlist.name);
+      option.value = playlist.id;
+      select.append(option);
+    }
+    select.addEventListener('change', async () => {
+      if (!select.value) return;
+      const target = select.value;
+      select.value = '';
+      try {
+        await api(`/api/playlists/${target}/tracks`, { clientId, trackId: track.id });
+        await loadLibrary();
+        const playlist = library.playlists.find(p => p.id === target);
+        toast(`Added ${track.title ? `“${track.title}” ` : 'song '}to “${playlist ? playlist.name : 'playlist'}”.`);
+      } catch (error) {
+        toast(error.message);
+      }
+    });
+    actions.append(select);
+  }
+  row.append(meta, actions);
+  return row;
+}
+
+function renderList(container, rows, emptyText) {
+  container.replaceChildren();
+  if (!rows.length) {
+    container.append(el('div', emptyText, 'empty'));
+    return;
+  }
+  for (const row of rows) container.append(row);
+}
+
+function renderLibrary() {
+  const container = qs('library');
+  const filterInput = qs('library-filter');
+  const filter = (filterInput?.value || '').trim().toLowerCase();
+  const downloaded = library.tracks.filter(t => t.sourceType === 'LOCAL' || t.cachedFileName || t.cacheStatus === 'READY');
+  const visible = filter
+    ? downloaded.filter(t => `${t.title || ''} ${t.artist || ''}`.toLowerCase().includes(filter))
+    : downloaded;
+
+  const count = qs('library-count');
+  if (count) {
+    count.textContent = filter
+      ? `${visible.length} of ${downloaded.length} songs`
+      : `${downloaded.length} ${downloaded.length === 1 ? 'song' : 'songs'}`;
+  }
+
+  renderList(container, visible.map(t => trackRow(t)),
+    filter ? 'No downloaded songs match that filter.' : 'No downloaded songs yet. Play or cache songs to see them here.');
+}
+
+function populatePlaylistTracks(details, tracks, playlistId) {
+  if (details.dataset.loaded) return;
+  details.dataset.loaded = '1';
+  const inner = details.querySelector('.list');
+  if (!inner) return;
+  inner.replaceChildren(...tracks.map((track, index) =>
+    trackRow(track, { playlistId, index, total: tracks.length })));
+}
+
+function renderPlaylists() {
+  const container = qs('playlists');
+  const importSelect = qs('import-playlist');
+  const previous = importSelect.value;
+  importSelect.replaceChildren();
+
+  const tracksById = new Map(library.tracks.map(t => [t.id, t]));
+  const rows = library.playlists.map(playlist => {
+    importSelect.append(Object.assign(el('option', playlist.name), { value: playlist.id }));
+    const row = el('div', null, 'item');
+    const meta = el('div', null, 'meta');
+    meta.append(el('div', playlist.name, 'title'));
+    // Keep playlist order (library.tracks is in insertion order, not playlist order).
+    const tracks = playlist.trackIds.map(id => tracksById.get(id)).filter(Boolean);
+    meta.append(el('div', `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'}`, 'muted small'));
+    const progressText = playlistProgressText(playlist);
+    const progressEl = el('div', progressText || null, 'muted small');
+    progressEl.dataset.playlistProgress = playlist.id;
+    progressEl.hidden = !progressText;
+    meta.append(progressEl);
+
+    const actions = el('div', null, 'row');
+    actions.append(command('Queue all', `/api/playlists/${playlist.id}/queue`, { mode: 'NORMAL' }));
+    actions.append(command('Next all', `/api/playlists/${playlist.id}/queue`, { mode: 'NEXT' }));
+
+    const downloadBtn = button('Download', () => withBusy(downloadBtn, 'Downloading…', async () => {
+      await api(`/api/playlists/${playlist.id}/download`, { clientId });
+      toast('Download started — progress shows beside each song.');
+      await refreshLibraryIfChanged();
+      await refreshDownloadProgress(true);
+    }).catch(error => toast(error.message)), 'small secondary');
+    actions.append(downloadBtn);
+
+    const deleteBtn = button('Delete', () => withBusy(deleteBtn, 'Deleting…', async () => {
+      if (!await askConfirm(`Delete playlist “${playlist.name}”? Songs stay in your library.`, 'Delete')) return;
+      await api(`/api/playlists/${playlist.id}`, { clientId }, 'DELETE');
+      await loadLibrary();
+    }).catch(error => toast(error.message)), 'small danger');
+    actions.append(deleteBtn);
+
+    row.append(meta, actions);
+    const wrapper = el('div', null, 'playlist-block');
+    wrapper.append(row);
+    if (tracks.length) {
+      // Collapsed by default: a 100-song playlist should not turn the whole
+      // library into an endless scroll. Track rows are built lazily on first open.
+      const details = el('details', null, 'playlist-tracks');
+      const summary = el('summary', `Show ${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'}`);
+      details.append(summary);
+      const inner = el('div', null, 'list');
+      details.append(inner);
+      details.addEventListener('toggle', () => {
+        if (details.open) {
+          openPlaylists.add(playlist.id);
+          populatePlaylistTracks(details, tracks, playlist.id);
+        } else {
+          openPlaylists.delete(playlist.id);
+        }
+      });
+      if (openPlaylists.has(playlist.id)) {
+        details.open = true;
+        populatePlaylistTracks(details, tracks, playlist.id);
+      }
+      wrapper.append(details);
+    } else {
+      wrapper.append(el('div', 'No songs yet.', 'empty'));
+    }
+    return wrapper;
+  });
+
+  if (previous && library.playlists.some(p => p.id === previous)) importSelect.value = previous;
+  renderList(container, rows, 'No playlists yet.');
+}
+
+function setState(next) {
+  state = next;
+  stateReceivedAt = performance.now();
+}
+
+function serverPosition() {
+  const elapsed = Math.max(0, performance.now() - stateReceivedAt);
+  return (state.positionMillis || 0) + elapsed + (isMaster() ? 0 : syncOffsetMs);
+}
+
+function formatTime(millis) {
+  if (!Number.isFinite(millis) || millis < 0) millis = 0;
+  const total = Math.floor(millis / 1000);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function syncOffsetLabel() {
+  const seconds = (syncOffsetMs / 1000).toFixed(1);
+  return `${syncOffsetMs > 0 ? '+' : ''}${seconds}s`;
+}
+
+function setSyncOffset(ms) {
+  syncOffsetMs = Math.max(-10000, Math.min(10000, Math.round(ms / 100) * 100));
+  store(SYNC_OFFSET_KEY, String(syncOffsetMs));
+  const label = qs('sync-offset-value');
+  if (label) label.textContent = syncOffsetLabel();
+  renderProgress();
+  correctPosition(true);
+}
+
+function audioForCurrent() {
+  // During crossfade keep reporting the outgoing track for stable progress/UI.
+  return activeAudio;
+}
+
+function correctPosition(force) {
+  if (isMaster() || !state.seekable || !state.current || !loadedAudioId) return;
+  const el = audioForCurrent();
+  const target = serverPosition() / 1000;
+  const drift = Math.abs(el.currentTime - target);
+  if (force || drift > 2) {
+    try { el.currentTime = Math.max(0, target); } catch (_) { /* metadata not ready */ }
+  }
+}
+
+function cancelCrossfade() {
+  if (fadeRaf) { cancelAnimationFrame(fadeRaf); fadeRaf = null; }
+  fadeTrackId = null;
+  suppressAudioEvents = true;
+  fadeAudio.pause();
+  fadeAudio.removeAttribute('src');
+  fadeAudio.load();
+  fadeAudio.volume = 0;
+  activeAudio.volume = userVolume;
+  setTimeout(() => { suppressAudioEvents = false; }, 300);
+}
+
+function startCrossfade(nextTrack) {
+  if (!crossfadeSeconds || !nextTrack || !state.playToken || fadeRaf) return;
+  if (fadeTrackId === nextTrack.id) return;
+  // Next track must be cached/local to have a stable stream URL.
+  const nextId = nextTrack.id;
+  fadeTrackId = nextId;
+  fadeAudio.volume = 0;
+  fadeAudio.src = `/api/stream/${encodeURIComponent(nextId)}`;
+  fadeAudio.load();
+  const begin = () => {
+    if (fadeTrackId !== nextId || !state.playing || localPaused) return;
+    const from = activeAudio;
+    const to = fadeAudio;
+    const start = performance.now();
+    const ms = crossfadeSeconds * 1000;
+    const oldId = loadedAudioId;
+    const oldToken = state.playToken;
+    // Tell the server to hold its natural end-of-track advance while we fade,
+    // so it cannot cut the outgoing track short before our finished(offset) handoff.
+    if (isMaster() && oldToken) {
+      api('/api/player/crossfade', { clientId, holdMillis: ms + 1000 }).catch(() => {});
+    }
+    suppressAudioEvents = true;
+    const step = now => {
+      if (fadeTrackId !== nextId) return;
+      const t = Math.min(1, (now - start) / ms);
+      from.volume = Math.cos(t * Math.PI / 2) * userVolume;
+      to.volume = Math.sin(t * Math.PI / 2) * userVolume;
+      if (t < 1) { fadeRaf = requestAnimationFrame(step); return; }
+      fadeRaf = null;
+      from.pause();
+      from.volume = 0;
+      to.volume = userVolume;
+      activeAudio = to;
+      fadeAudio = from;
+      loadedAudioId = nextId;
+      fadeTrackId = null;
+      setTimeout(() => { suppressAudioEvents = false; }, 300);
+      if (isMaster() && oldToken && state.playToken === oldToken && state.current?.id === oldId) {
+        // The next track has already been audible during the fade; tell the
+        // server to start its clock at that offset so listeners stay in sync.
+        const playedMillis = Number.isFinite(to.currentTime)
+          ? Math.max(0, Math.round(to.currentTime * 1000)) : 0;
+        api('/api/player/finished', { clientId, token: oldToken, positionMillis: playedMillis }).catch(() => {});
+      }
+    };
+    to.play().then(() => {
+      if (fadeTrackId !== nextId) { to.pause(); return; }
+      fadeRaf = requestAnimationFrame(step);
+    }).catch(() => {
+      if (fadeTrackId === nextId) {
+        fadeTrackId = null;
+        to.pause();
+        to.volume = 0;
+        from.volume = userVolume;
+        setTimeout(() => { suppressAudioEvents = false; }, 300);
+      }
+    });
+  };
+  if (fadeAudio.readyState >= 2) begin();
+  else fadeAudio.addEventListener('canplay', begin, { once: true });
+}
+
+function updateMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  const track = state.current;
+  if ('MediaMetadata' in window && track && track.id !== mediaSessionTrackId) {
+    mediaSessionTrackId = track.id;
+    const artwork = track.artworkUrl ? [{ src: track.artworkUrl }] : [];
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title || 'Untitled',
+      artist: track.artist || 'Music Web',
+      album: 'Music Web',
+      artwork,
+    });
+  } else if (!track && mediaSessionTrackId !== null) {
+    mediaSessionTrackId = null;
+    navigator.mediaSession.metadata = null;
+  }
+  // Keeps the OS media notification alive through track switches, which also
+  // stops mobile browsers from discarding the tab between songs.
+  navigator.mediaSession.playbackState = !track ? 'none'
+    : ((state.playing && !localPaused) ? 'playing' : 'paused');
+}
+
+function seekBy(seconds) {
+  if (!isMaster() || !state.seekable || !loadedAudioId) return;
+  cancelCrossfade();
+  const target = Math.max(0, audioForCurrent().currentTime + seconds);
+  api('/api/player/seek', { clientId, positionMillis: Math.round(target * 1000) })
+    .catch(() => {});
+}
+
+function setupMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  const handlers = {
+    play: () => {
+      if (isMaster()) api('/api/player/play', { clientId }).catch(() => {});
+      else {
+        localPaused = false;
+        correctPosition(true);
+        tryPlay(true);
+        updateMediaSession();
+      }
+    },
+    pause: () => {
+      if (isMaster()) api('/api/player/pause', { clientId }).catch(() => {});
+      else {
+        // Listeners cannot pause; immediately resume so the station keeps playing.
+        localPaused = false;
+        correctPosition(true);
+        tryPlay(true);
+        updateMediaSession();
+      }
+    },
+    nexttrack: () => {
+      if (isMaster()) api('/api/player/skip', { clientId }).catch(() => {});
+    },
+    seekbackward: details => seekBy(-(details.seekOffset || 10)),
+    seekforward: details => seekBy(details.seekOffset || 10),
+    seekto: details => {
+      if (isMaster() && Number.isFinite(details.seekTime)) {
+        cancelCrossfade();
+        api('/api/player/seek', { clientId, positionMillis: Math.round(details.seekTime * 1000) })
+          .catch(() => {});
+      }
+    },
+  };
+  for (const [action, handler] of Object.entries(handlers)) {
+    try { navigator.mediaSession.setActionHandler(action, handler); } catch (_) { /* unsupported */ }
+  }
+}
+
+function renderPlayer() {
+  const track = state.current;
+  const signature = [
+    track?.id || '', track?.title || '', track?.artist || '',
+    track?.playCount ?? 0, track?.cacheStatus || '', track?.cachedFileName || '',
+    track?.artworkUrl || '', state.playing, state.buffering, state.durationMillis || 0,
+  ].join('|');
+  if (signature !== headerSignature) {
+    headerSignature = signature;
+    qs('now-title').textContent = track ? track.title : 'Nothing playing';
+    qs('now-artist').textContent = track ? (track.artist || '') : '';
+    const art = qs('now-art');
+    if (art) {
+      if (track?.artworkUrl) { art.src = track.artworkUrl; art.hidden = false; }
+      else { art.removeAttribute('src'); art.hidden = true; }
+    }
+    const badges = qs('now-badges');
+    badges.replaceChildren();
+    if (track) badges.append(badgesFor(track));
+    qs('preparing').hidden = !state.buffering;
+    qs('time-total').textContent = formatTime(state.durationMillis);
+    document.title = track ? `${track.title} · Music Web` : 'Music Web';
+    updateMiniPlayer();
+  }
+
+  // Never point the element at a song that is still downloading.
+  const trackId = track ? track.id : null;
+  const playbackId = track && !state.buffering && state.playToken ? track.id : null;
+  if (!track) {
+    cancelCrossfade();
+    if (activeAudio.hasAttribute('src')) {
+      suppressAudioEvents = true;
+      activeAudio.pause();
+      activeAudio.removeAttribute('src');
+      activeAudio.load();
+      setTimeout(() => { suppressAudioEvents = false; }, 300);
+    }
+    loadedAudioId = null;
+  } else if (playbackId !== loadedAudioId) {
+    const curSrc = activeAudio.getAttribute('src') || '';
+    // Use trackId (not playbackId) so a crossfade handoff still matches while
+    // the server briefly reports buffering=true for the track we already loaded.
+    const alreadyThere = curSrc.includes(encodeURIComponent(trackId));
+    const fadingIn = fadeRaf && fadeTrackId === trackId;
+    if (fadingIn || alreadyThere) {
+      loadedAudioId = trackId;
+      if (alreadyThere && state.seekable && !state.buffering) {
+        // Follow the authoritative position after a buffering/crossfade handoff.
+        try { activeAudio.currentTime = Math.max(0, serverPosition() / 1000); } catch (_) { /* metadata not ready */ }
+      }
+    } else if (state.buffering) {
+      // The new track is still being prepared and the element is not on it yet.
+      // Leave the current element alone until it is ready; this avoids a
+      // pause/resume hiccup during the crossfade handoff.
+    } else {
+      const dur = Number.isFinite(activeAudio.duration) ? activeAudio.duration : 0;
+      const remaining = dur > 0 ? dur - activeAudio.currentTime : Infinity;
+      const nearEnd = remaining <= crossfadeSeconds + 1.5;
+      const canFade = crossfadeSeconds > 0 && state.playing && !localPaused
+        && activeAudio.hasAttribute('src') && !activeAudio.paused && !state.buffering
+        && nearEnd;
+      if (canFade) {
+        // Preemptive near-end transition; otherwise prefer a clean switch.
+        suppressAudioEvents = true;
+        switchingTrack = true;
+        loadedAudioId = playbackId;
+        startCrossfade(track);
+        setTimeout(() => { suppressAudioEvents = false; }, 1000);
+        setTimeout(() => { switchingTrack = false; }, crossfadeSeconds * 1000 + 1000);
+      } else {
+        cancelCrossfade();
+        suppressAudioEvents = true;
+        switchingTrack = true;
+        activeAudio.pause();
+        if (playbackId) {
+          activeAudio.src = `/api/stream/${encodeURIComponent(playbackId)}`;
+          activeAudio.load();
+          needPositionFix = true;
+        }
+        loadedAudioId = playbackId;
+        setTimeout(() => { suppressAudioEvents = false; }, 1000);
+        setTimeout(() => { if (!activeAudio.paused) switchingTrack = false; }, 4000);
+      }
+    }
+  }
+
+  const cur = audioForCurrent();
+  if (playbackId && state.playing && cur.paused && !localPaused) {
+    console.log('[music] renderPlayer resuming paused track=%s master=%s', state.current?.id, isMaster());
+    tryPlay();
+  } else if (playbackId && !state.playing && !cur.paused) {
+    console.log('[music] renderPlayer pausing audio track=%s master=%s', state.current?.id, isMaster());
+    lastPauseAt = Date.now();
+    cur.pause();
+  }
+  if (!state.playing) {
+    localPaused = false;
+    if (fadeRaf) cancelCrossfade();
+  }
+  if (state.buffering && fadeRaf) cancelCrossfade();
+  updateListenPrompt();
+  updateMediaSession();
+  renderQueue();
+}
+
+function tryPlay(force) {
+  if (force) localPaused = false;
+  // Don't fight a pause the user just issued (native controls, UI, or page hide).
+  if (!force && Date.now() - lastPauseAt < 1500) {
+    console.log('[music] tryPlay suppressed: paused %dms ago', Date.now() - lastPauseAt);
+    updateListenPrompt();
+    return;
+  }
+  if (!force && listenBlocked && Date.now() - playAttemptAt < 3000) return;
+  playAttemptAt = Date.now();
+  const el = audioForCurrent();
+  if (!el.hasAttribute('src')) return;
+  console.log('[music] tryPlay force=%s localPaused=%s master=%s track=%s',
+    force, localPaused, isMaster(), state.current?.id);
+  const attempt = el.play();
+  if (!attempt || typeof attempt.then !== 'function') {
+    console.log('[music] tryPlay play() returned no promise (autoplay not supported)');
+    updateListenPrompt();
+    return;
+  }
+  attempt.then(() => {
+    console.log('[music] tryPlay play() resolved');
+    updateListenPrompt();
+  }).catch(() => {
+    console.log('[music] tryPlay play() rejected (autoplay blocked)');
+    updateListenPrompt();
+  });
+}
+
+function renderQueue() {
+  const count = state.queue.length;
+  const badge = qs('queue-badge');
+  if (badge) {
+    badge.textContent = count > 99 ? '99+' : String(count);
+    badge.hidden = count === 0;
+  }
+  const countLabel = qs('queue-count');
+  if (countLabel) countLabel.textContent = count === 1 ? '1 song' : `${count} songs`;
+
+  const now = qs('queue-now');
+  if (now) {
+    if (state.current) {
+      now.hidden = false;
+      now.replaceChildren(
+        el('span', 'Now playing', 'queue-now-label'),
+        el('span', state.current.title || 'Untitled', 'queue-now-title'),
+      );
+    } else {
+      now.hidden = true;
+      now.replaceChildren();
+    }
+  }
+
+  const nextUp = qs('next-up');
+  if (nextUp) {
+    const nextTrack = state.queue[0]?.track;
+    nextUp.hidden = !nextTrack;
+    nextUp.textContent = nextTrack ? `Next: ${nextTrack.title || 'Untitled'}` : '';
+  }
+
+  const signature = state.queue.map(entry => entry.entryId).join(',');
+  if (signature === queueSignature) return;
+  queueSignature = signature;
+
+  const container = qs('queue');
+  const master = isMaster();
+  const rows = state.queue.map((entry, index) => {
+    const track = entry.track;
+    const row = el('div', null, 'item queue-item');
+    row.append(el('span', String(index + 1), 'queue-index'));
+
+    const meta = el('div', null, 'meta');
+    meta.append(el('div', track.title || 'Untitled', 'title'));
+    const duration = Number(track.durationMillis) > 0 ? formatTime(track.durationMillis) : '';
+    const detail = [track.artist || '', duration].filter(Boolean).join(' · ');
+    if (detail) meta.append(el('div', detail, 'muted small'));
+    row.append(meta);
+
+    if (master) {
+      const actions = el('div', null, 'queue-actions');
+      const move = el('div', null, 'move-group');
+      const upBtn = button('↑', () => {
+        api('/api/queue/move', { clientId, from: index, to: index - 1 }).catch(error => toast(error.message));
+      }, 'small secondary');
+      const downBtn = button('↓', () => {
+        api('/api/queue/move', { clientId, from: index, to: index + 1 }).catch(error => toast(error.message));
+      }, 'small secondary');
+      upBtn.disabled = index === 0;
+      downBtn.disabled = index >= state.queue.length - 1;
+      upBtn.title = 'Move up'; downBtn.title = 'Move down';
+      upBtn.setAttribute('aria-label', `Move ${track.title || 'this song'} up in queue`);
+      downBtn.setAttribute('aria-label', `Move ${track.title || 'this song'} down in queue`);
+      move.append(upBtn, downBtn);
+
+      const playBtn = button('▶', () => {
+        api('/api/play-now', { clientId, trackId: track.id }).catch(error => toast(error.message));
+      }, 'small secondary');
+      playBtn.setAttribute('aria-label', `Play ${track.title || 'this song'} now`);
+      playBtn.title = 'Play now';
+
+      const removeBtn = button('×', () => {
+        api(`/api/queue/${encodeURIComponent(entry.entryId)}`, { clientId }, 'DELETE')
+          .catch(error => toast(error.message));
+      }, 'small danger');
+      removeBtn.setAttribute('aria-label', `Remove ${track.title || 'this song'} from the queue`);
+      removeBtn.title = 'Remove from queue';
+
+      actions.append(move, playBtn, removeBtn);
+      row.append(actions);
+    }
+    return row;
+  });
+  renderList(container, rows, master
+    ? 'Queue is empty. Add songs from the Library tab.'
+    : 'Queue is empty.');
+}
+
+function renderProgress() {
+  const el = audioForCurrent();
+  const duration = Number.isFinite(el.duration) && el.duration > 0
+    ? el.duration * 1000 : state.durationMillis;
+  const position = loadedAudioId && Number.isFinite(el.currentTime)
+    ? el.currentTime * 1000 : serverPosition();
+  qs('time-current').textContent = formatTime(position);
+  qs('time-total').textContent = formatTime(duration);
+  const pct = duration > 0 ? Math.max(0, Math.min(100, (position / duration) * 100)) : 0;
+  qs('progress-bar').style.width = `${pct}%`;
+  const miniBar = qs('mini-progress-bar');
+  if (miniBar) miniBar.style.width = `${pct}%`;
+
+  if ('mediaSession' in navigator && navigator.mediaSession.setPositionState
+      && loadedAudioId && Number.isFinite(el.duration) && el.duration > 0) {
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: el.duration,
+        position: Math.min(Math.max(el.currentTime, 0), el.duration),
+        playbackRate: el.playbackRate || 1,
+      });
+    } catch (_) { /* some browsers reject while metadata is loading */ }
+  }
+}
+
+// ---- Forms and buttons ----------------------------------------------------
+
+qs('search-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const query = qs('search-query').value.trim();
+  if (!query) return toast('Enter a song name or link to search.');
+  const sourceType = qs('search-source').value;
+  withBusy(qs('search-btn'), 'Searching…', async () => {
+    const results = await api('/api/search', { clientId, query, sourceType });
+    const container = qs('search-results');
+    container.replaceChildren(...results.map(track => trackRow(track)));
+    if (!results.length) container.append(el('div', 'No results found.', 'empty'));
+    qs('search-summary').hidden = false;
+    qs('search-count').textContent = results.length === 1 ? '1 result' : `${results.length} results`;
+    await loadLibrary();
+  }).catch(error => toast(error.message));
+});
+
+qs('search-clear').addEventListener('click', () => {
+  qs('search-results').replaceChildren();
+  qs('search-summary').hidden = true;
+  qs('search-query').value = '';
+  qs('search-query').focus();
+});
+
+qs('upload-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const input = qs('upload-file');
+  const file = input.files && input.files[0];
+  if (!file) return toast('Choose an audio file first.');
+  const body = new FormData();
+  body.append('clientId', clientId);
+  body.append('file', file);
+  withBusy(qs('upload-btn'), 'Uploading…', async () => {
+    const response = await fetch('/api/upload', { method: 'POST', body });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new Error(errorMessage(text, response.statusText || `Upload failed (${response.status}).`));
+    }
+    let track = null;
+    try { track = text ? JSON.parse(text) : null; } catch (_) { /* ignore */ }
+    input.value = '';
+    await loadLibrary();
+    toast(`Uploaded “${track && track.title ? track.title : file.name}”.`);
+  }).catch(error => toast(error.message));
+});
+
+qs('library-filter').addEventListener('input', () => {
+  clearTimeout(libraryFilterTimer);
+  libraryFilterTimer = setTimeout(renderLibrary, 150);
+});
+
+qs('playlist-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const name = qs('playlist-name').value.trim();
+  if (!name) return;
+  withBusy(qs('playlist-create-btn'), 'Creating…', async () => {
+    await api('/api/playlists', { clientId, name });
+    qs('playlist-name').value = '';
+    await loadLibrary();
+  }).catch(error => toast(error.message));
+});
+
+qs('import-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const id = qs('import-playlist').value;
+  if (!id) return toast('Create a playlist first.');
+  const query = qs('import-query').value.trim();
+  if (!query) return toast('Enter a playlist link to import.');
+  const sourceType = qs('import-source').value;
+  withBusy(qs('import-btn'), 'Importing…', async () => {
+    await api(`/api/playlists/${id}/import`, { clientId, query, sourceType });
+    qs('import-query').value = '';
+    await loadLibrary();
+  }).catch(error => toast(error.message));
+});
+
+qs('skip-btn').addEventListener('click', () => { cancelCrossfade(); api('/api/player/skip', { clientId }).catch(error => toast(error.message)); });
+qs('stop-btn').addEventListener('click', async () => {
+  if (!await askConfirm('Stop playback and clear the queue?', 'Stop')) return;
+  cancelCrossfade();
+  api('/api/player/stop', { clientId }).catch(error => toast(error.message));
+});
+qs('listen-btn').addEventListener('click', () => tryPlay(true));
+qs('mini-listen').addEventListener('click', () => tryPlay(true));
+qs('mini-open').addEventListener('click', () => showView('player'));
+
+qs('queue-clear').addEventListener('click', async () => {
+  if (!await askConfirm('Clear all songs waiting in the queue?', 'Clear')) return;
+  withBusy(qs('queue-clear'), 'Clearing…', () =>
+    api('/api/queue/clear', { clientId }).catch(error => toast(error.message)));
+});
+
+function fillPlaylistTargetSelect() {
+  const select = qs('playlist-save-target');
+  const previous = select.value;
+  select.replaceChildren(el('option', 'Choose a playlist…'));
+  select.firstChild.value = '';
+  for (const playlist of library.playlists) {
+    const option = el('option', playlist.name);
+    option.value = playlist.id;
+    select.append(option);
+  }
+  if (previous && library.playlists.some(p => p.id === previous)) select.value = previous;
+}
+
+qs('queue-save-playlist').addEventListener('click', () => {
+  if (!state.queue.length) return toast('Queue is empty.');
+  fillPlaylistTargetSelect();
+  qs('playlist-save-name').value = '';
+  qs('playlist-save-name').disabled = false;
+  qs('playlist-save-target').value = '';
+  qs('playlist-save-message').textContent = '';
+  qs('playlist-save-dialog').showModal();
+  qs('playlist-save-name').focus();
+});
+
+qs('playlist-save-target').addEventListener('change', event => {
+  const target = event.target.value;
+  const name = qs('playlist-save-name');
+  name.disabled = !!target;
+  if (target) name.value = '';
+  qs('playlist-save-message').textContent = '';
+});
+
+qs('playlist-save-cancel').addEventListener('click', () => qs('playlist-save-dialog').close());
+
+qs('playlist-save-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const target = qs('playlist-save-target').value;
+  const name = qs('playlist-save-name').value.trim();
+  const trackIds = state.queue.map(entry => entry.track.id);
+  if (!target && !name) {
+    qs('playlist-save-message').textContent = 'Enter a name or choose an existing playlist.';
+    return;
+  }
+  withBusy(qs('playlist-save-confirm'), 'Saving…', async () => {
+    try {
+      if (target) {
+        await api(`/api/playlists/${target}/tracks/bulk`, { clientId, trackIds });
+        const playlist = library.playlists.find(p => p.id === target);
+        toast(`Added ${trackIds.length} songs to “${playlist ? playlist.name : 'playlist'}”.`);
+      } else {
+        await api('/api/queue/save-playlist', { clientId, name });
+        toast(`Saved ${trackIds.length} songs to “${name}”.`);
+      }
+      qs('playlist-save-dialog').close();
+      await loadLibrary();
+    } catch (error) {
+      qs('playlist-save-message').textContent = error.message;
+    }
+  });
+});
+
+document.querySelectorAll('.tabbar .tab').forEach(tab => {
+  tab.addEventListener('click', () => showView(tab.dataset.view));
+});
+
+document.querySelector('.tabbar').addEventListener('keydown', event => {
+  const tabs = [...document.querySelectorAll('.tabbar .tab')].filter(t => !t.hidden);
+  const index = tabs.indexOf(document.activeElement);
+  if (index === -1) return;
+  let next;
+  if (event.key === 'ArrowRight') next = tabs[(index + 1) % tabs.length];
+  else if (event.key === 'ArrowLeft') next = tabs[(index - 1 + tabs.length) % tabs.length];
+  else if (event.key === 'Home') next = tabs[0];
+  else if (event.key === 'End') next = tabs[tabs.length - 1];
+  else return;
+  event.preventDefault();
+  next.focus();
+  showView(next.dataset.view);
+});
+
+qs('request-control-btn').addEventListener('click', async () => {
+  try { applyControl(await api('/api/session/request', { clientId })); }
+  catch (error) { toast(error.message); }
+});
+
+qs('sync-minus-1').addEventListener('click', () => setSyncOffset(syncOffsetMs - 1000));
+qs('sync-minus').addEventListener('click', () => setSyncOffset(syncOffsetMs - 100));
+qs('sync-plus').addEventListener('click', () => setSyncOffset(syncOffsetMs + 100));
+qs('sync-plus-1').addEventListener('click', () => setSyncOffset(syncOffsetMs + 1000));
+qs('sync-reset').addEventListener('click', () => setSyncOffset(0));
+qs('sync-now').addEventListener('click', () => correctPosition(true));
+qs('sync-offset-value').textContent = syncOffsetLabel();
+
+const storedVolume = Number(storedOr(VOLUME_KEY, '1'));
+userVolume = Number.isFinite(storedVolume) ? Math.min(1, Math.max(0, storedVolume)) : 1;
+audio.volume = userVolume;
+audioNext.volume = 0;
+qs('volume').value = String(userVolume);
+qs('volume').addEventListener('input', event => {
+  userVolume = Number(event.target.value);
+  store(VOLUME_KEY, event.target.value);
+  if (fadeRaf) return; // fade loop owns volumes during crossfade
+  activeAudio.volume = userVolume;
+  fadeAudio.volume = 0;
+});
+
+const crossfadeSelect = qs('crossfade');
+crossfadeSelect.value = String(crossfadeSeconds);
+crossfadeSelect.addEventListener('change', event => {
+  crossfadeSeconds = Number(event.target.value) || 0;
+  store(CROSSFADE_KEY, String(crossfadeSeconds));
+});
+
+
+qs('key-btn').addEventListener('click', () => {
+  qs('device-name').value = deviceName;
+  qs('master-key').value = masterKey;
+  qs('key-message').textContent = '';
+  qs('key-dialog').showModal();
+});
+
+qs('key-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const key = qs('master-key').value.trim();
+  if (!key) { qs('key-message').textContent = 'Enter the owner key.'; return; }
+  const saveBtn = qs('key-save');
+  await withBusy(saveBtn, 'Checking…', async () => {
+    try {
+      const result = await api('/api/session/claim', { clientId, key });
+      masterKey = key;
+      deviceName = qs('device-name').value.trim() || defaultDeviceName();
+      store(MASTER_KEY_KEY, masterKey);
+      store(DEVICE_KEY, deviceName);
+      applyControl(result);
+      qs('key-message').textContent = 'You are the master on this device.';
+      qs('key-dialog').close();
+    } catch (error) {
+      qs('key-message').textContent = error.message;
+    }
+  });
+});
+
+qs('key-close').addEventListener('click', () => qs('key-dialog').close());
+
+qs('key-clear').addEventListener('click', () => {
+  forget(MASTER_KEY_KEY);
+  masterKey = '';
+  qs('key-message').textContent = 'Key forgotten on this device.';
+});
+
+qs('key-release').addEventListener('click', async () => {
+  try {
+    applyControl(await api('/api/session/release', { clientId }));
+    qs('key-message').textContent = 'Control released.';
+  } catch (error) {
+    qs('key-message').textContent = error.message;
+  }
+});
+
+function maybeStartCrossfade() {
+  if (!isMaster() || fadeRaf || !crossfadeSeconds || !state.playing || localPaused) return;
+  if (!state.queue.length || !state.current || state.buffering || !state.playToken) return;
+  const el = audioForCurrent();
+  if (!Number.isFinite(el.duration) || el.duration <= 0) return;
+  const remaining = el.duration - el.currentTime;
+  if (remaining > crossfadeSeconds + 0.5 || remaining < 0.5) return;
+  const next = state.queue[0]?.track;
+  if (!next || next.id === state.current?.id) return;
+  // Only crossfade into tracks the /api/stream endpoint can serve immediately.
+  if (next.sourceType !== 'LOCAL' && !next.cachedFileName) return;
+  startCrossfade(next);
+}
+
+// ---- Audio events ---------------------------------------------------------
+
+function onLoadedMetadata(event) {
+  const el = event.target;
+  if (el !== activeAudio) return;
+  if (state.seekable && state.positionMillis > 1500) {
+    try { el.currentTime = serverPosition() / 1000; } catch (_) { /* not ready */ }
+  }
+  correctPosition(true);
+  if (isMaster() && state.current && Number.isFinite(el.duration) && el.duration > 0) {
+    const millis = Math.round(el.duration * 1000);
+    if (Math.abs(millis - (state.durationMillis || 0)) > 500) {
+      api(`/api/tracks/${state.current.id}/duration`, { clientId, durationMillis: millis })
+        .catch(console.error);
+    }
+  }
+  renderProgress();
+}
+audio.addEventListener('loadedmetadata', onLoadedMetadata);
+audioNext.addEventListener('loadedmetadata', onLoadedMetadata);
+
+function onCanPlay(event) {
+  if (event.target !== activeAudio) return;
+  if (needPositionFix) { correctPosition(true); needPositionFix = false; }
+}
+audio.addEventListener('canplay', onCanPlay);
+audioNext.addEventListener('canplay', onCanPlay);
+
+function onSeeked(event) {
+  if (event.target !== activeAudio || suppressAudioEvents) return;
+  const el = event.target;
+  if (isMaster()) {
+    if (loadedAudioId) {
+      api('/api/player/seek', { clientId, positionMillis: Math.round(el.currentTime * 1000) })
+        .catch(console.error);
+    }
+    return;
+  }
+  // Listeners cannot move the station clock; snap back if they drag the native bar.
+  if (state.seekable && loadedAudioId) {
+    const target = serverPosition() / 1000;
+    if (Math.abs(el.currentTime - target) > 1.5) {
+      correctPosition(true);
+      toast('Only the master can seek.');
+    }
+  }
+}
+audio.addEventListener('seeked', onSeeked);
+audioNext.addEventListener('seeked', onSeeked);
+
+function onPlay(event) {
+  if (event.target !== activeAudio) return;
+  switchingTrack = false;
+  if (suppressAudioEvents) {
+    console.log('[music] onPlay suppressed (suppressAudioEvents=true) track=%s', state.current?.id);
+    return;
+  }
+  console.log('[music] onPlay master=%s state.playing=%s localPaused=%s buffering=%s track=%s',
+    isMaster(), state?.playing, localPaused, state?.buffering, state.current?.id);
+  if (!isMaster()) {
+    // Listener resumed playback locally (native controls / OS media controls).
+    if (state && state.playing) {
+      localPaused = false;
+      correctPosition(true);
+    }
+    updateListenPrompt();
+    updateMediaSession();
+    return;
+  }
+  // The master's native controls are authoritative: if the local audio element
+  // just started playing, tell the server to resume regardless of the stale
+  // local `state.playing` snapshot (otherwise a native play after a pause is
+  // silently dropped and the next renderPlayer poll pauses us again).
+  if (state.buffering || loadedAudioId !== state.current?.id) return;
+  api('/api/player/play', { clientId }).catch(console.error);
+}
+function onPause(event) {
+  if (event.target !== activeAudio || suppressAudioEvents) return;
+  const el = event.target;
+  const nearEnd = Number.isFinite(el.duration) && el.duration > 0
+    && el.currentTime >= el.duration - 0.75;
+  const reasons = [];
+  if (!isMaster()) reasons.push('listener');
+  if (switchingTrack) reasons.push('switchingTrack');
+  if (el.ended) reasons.push('ended');
+  if (nearEnd) reasons.push('nearEnd');
+  if (state.buffering) reasons.push('buffering');
+  if (loadedAudioId !== state.current?.id) reasons.push('trackMismatch');
+  if (document.visibilityState !== 'visible') reasons.push('pageHidden');
+  console.log('[music] onPause master=%s visibility=%s localPaused=%s playing=%s seekable=%s '
+    + 'track=%s currentTime=%.3f duration=%s reasons=%s',
+    isMaster(), document.visibilityState, localPaused, state?.playing, state?.seekable,
+    state.current?.id, el.currentTime,
+    Number.isFinite(el.duration) ? el.duration.toFixed(3) : 'null',
+    reasons.length ? reasons.join(',') : 'none');
+  if (!isMaster()) {
+    // Listeners cannot pause; if the browser paused their media (background,
+    // OS media controls), immediately resume so they keep following the station.
+    if (state && state.playing && !switchingTrack && !el.ended && !nearEnd
+        && !state.buffering && loadedAudioId === state.current?.id) {
+      localPaused = false;
+      correctPosition(true);
+      tryPlay(true);
+      updateMediaSession();
+    }
+    return;
+  }
+  if (!state || !state.playing) {
+    console.log('[music] onPause master ignored (not playing or no state)');
+    return;
+  }
+  // Mobile browsers pause media when backgrounded/locked; pausing the server
+  // here would stop the station for everyone. Resume sync on visibilitychange.
+  if (document.visibilityState !== 'visible') {
+    console.log('[music] onPause master ignored (page hidden, keeping station playing)');
+    return;
+  }
+  if (switchingTrack || el.ended || nearEnd || state.buffering || loadedAudioId !== state.current?.id) {
+    console.log('[music] onPause master ignored (' + reasons.join(',') + ')');
+    return;
+  }
+  console.log('[music] onPause master pausing station track=%s', state.current?.id);
+  lastPauseAt = Date.now();
+  api('/api/player/pause', { clientId }).catch(console.error);
+}
+function onEnded(event) {
+  if (event.target !== activeAudio) return;
+  if (!isMaster() || !state.playToken || suppressAudioEvents) return;
+  if (fadeRaf) return; // crossfade will complete; server advances from master time
+  api('/api/player/finished', { clientId, token: state.playToken }).catch(console.error);
+}
+for (const el of [audio, audioNext]) {
+  el.addEventListener('play', onPlay);
+  el.addEventListener('pause', onPause);
+  el.addEventListener('ended', onEnded);
+}
+audio.addEventListener('timeupdate', () => { if (activeAudio === audio) { renderProgress(); maybeStartCrossfade(); } });
+audioNext.addEventListener('timeupdate', () => { if (activeAudio === audioNext) { renderProgress(); maybeStartCrossfade(); } });
+
+// ---- Keep-alive / sync ----------------------------------------------------
+
+async function requestWakeLock() {
+  if (!('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch (_) {
+    // Wake Lock needs HTTPS or localhost. Audio playback still keeps the tab alive.
+  }
+}
+document.addEventListener('click', requestWakeLock, { once: true });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    requestWakeLock();
+    api('/api/session/ping', { clientId }).catch(() => {});
+    refreshLibraryIfChanged();
+    // Master tab may have been paused by the browser while backgrounded.
+    // Nudge playback back to the server-authoritative state.
+    if (isMaster() && state.playing && !state.buffering && state.current && loadedAudioId === state.current.id) {
+      const cur = audioForCurrent();
+      if (cur.paused && !localPaused && Date.now() - lastPauseAt >= 1500) {
+        console.log('[music] visibilitychange master resuming track=%s', state.current.id);
+        tryPlay(true);
+      } else if (cur.paused && !localPaused) {
+        console.log('[music] visibilitychange master resume suppressed: paused %dms ago', Date.now() - lastPauseAt);
+      }
+    } else if (!isMaster() && state.playing && !localPaused) {
+      console.log('[music] visibilitychange listener correcting position track=%s', state.current?.id);
+      correctPosition(true);
+      tryPlay(true);
+    }
+  }
+});
+
+setInterval(() => {
+  api('/api/session/ping', { clientId }).catch(() => {});
+  api('/api/state', {}, 'GET').then(next => {
+    // Never let a slow poll response overwrite a newer SSE snapshot.
+    if ((next.updatedAt || 0) < (state.updatedAt || 0)) return;
+    setState(next);
+    renderPlayer();
+    renderQueue();
+  }).catch(() => {});
+}, 15000);
+
+setInterval(refreshLibraryIfChanged, 10000);
+setInterval(() => refreshDownloadProgress(false), 1500);
+
+setInterval(() => {
+  if (!isMaster() && state.playing && state.seekable) correctPosition(false);
+}, 3000);
+
+// The master is the source of truth for playback position. Report its actual
+// audio clock to the server so the server clock follows it (instead of the two
+// drifting apart and the server advancing tracks early). The master's own audio
+// is never snapped, so it never skips.
+setInterval(() => {
+  if (!isMaster() || !state.playing || !state.seekable || !loadedAudioId) return;
+  if (fadeRaf || switchingTrack) return;
+  const el = audioForCurrent();
+  if (!el || !Number.isFinite(el.currentTime)) return;
+  api('/api/player/report', { clientId, positionMillis: Math.round(el.currentTime * 1000) })
+    .catch(() => {});
+}, 1500);
+
+
+const stream = new EventSource(`/api/events?clientId=${encodeURIComponent(clientId)}`);
+stream.addEventListener('state', event => {
+  const previousPosition = state.positionMillis || 0;
+  const previousUpdatedAt = state.updatedAt || Date.now();
+  const next = JSON.parse(event.data);
+  setState(next);
+  // Only a real server-side seek should force listeners to jump; normal clock
+  // progress between two snapshots is not a jump.
+  const expected = previousPosition + Math.max(0, (next.updatedAt || Date.now()) - previousUpdatedAt);
+  const jumped = Math.abs((next.positionMillis || 0) - expected) > 3000;
+  renderPlayer();
+  renderQueue();
+  renderProgress();
+  // Master seeked: pull listeners to the new spot right away.
+  if (jumped) { cancelCrossfade(); if (!isMaster()) correctPosition(true); }
+});
+stream.addEventListener('control', event => applyControl(JSON.parse(event.data)));
+stream.addEventListener('open', () => setConnected(true));
+stream.addEventListener('error', () => setConnected(false));
+
+showView('player');
+setupMediaSession();
+register().catch(console.error);

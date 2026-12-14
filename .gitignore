@@ -1,0 +1,25 @@
+# Build output
+target/
+
+# Runtime data (library.json, cached + uploaded audio)
+data/
+
+# Secrets and machine-specific config — never commit
+web.env
+.env
+*.env
+cloudflared.yml
+
+# Logs
+*.log
+logs/
+
+# Accidental scp artifact on the server
+C:UsersNourose/
+
+# Editors / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

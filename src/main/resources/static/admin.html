@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Music Web Admin</title>
+  <link rel="stylesheet" href="/styles.css?v=20">
+</head>
+<body>
+<header>
+  <h1>Music Web Admin</h1>
+  <a href="/">Back to player</a>
+</header>
+<main class="panel">
+  <div class="row">
+    <input type="password" id="admin-token" placeholder="Admin token">
+    <button id="load-btn">Load cache</button>
+  </div>
+  <p class="muted small">Cached files, matched uploads, and failed downloads. Unlink never deletes your upload; Delete only removes a downloaded cache file.</p>
+  <div id="cache" class="list"></div>
+</main>
+<script src="/admin.js"></script>
+</body>
+</html>
