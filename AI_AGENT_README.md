@@ -48,6 +48,12 @@ mvn clean package
 java -jar target/music-web.jar
 ```
 
+## Git / GitHub
+- Repo: `git@github.com:NouroseSajid/web-music-player.git` (private). The server's SSH key is already authorized as `NouroseSajid`, so commit/push from the server (there is no git/gh on the Windows box).
+- **The GitHub repo uses the SHA-256 object format.** A plain `git init` (SHA-1) fails on push with `the receiving end does not support this repository's hash algorithm`. Re-create the local repo with `git init -b main --object-format=sha256`.
+- Never commit `web.env`, `cloudflared.yml`, `data/`, `target/` or `*.log` — `.gitignore` covers them.
+- Push: `cd ~/coding_projects/music-web && git add -A && git commit -m "..." && git push`
+
 ## Code map (read only what you need)
 - `src/main/resources/static/index.html` — UI shell (Player/Queue/Library tabs, mini-player, Tap-to-listen buttons, sync/volume controls).
 - `src/main/resources/static/app.js` — client state, SSE/control handling, audio playback, sync, queue/library rendering.
