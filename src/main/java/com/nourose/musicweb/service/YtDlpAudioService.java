@@ -47,6 +47,7 @@ public class YtDlpAudioService {
                 "--no-playlist",
                 "--no-warnings",
                 "-o", "-",
+                "--",
                 track.location()
         ));
         Process process = new ProcessBuilder(command).start();
@@ -82,8 +83,9 @@ public class YtDlpAudioService {
                 "--newline",
                 "--force-overwrites",
                 "--ffmpeg-location", ffmpegPath,
-                "--postprocessor-args", "ffmpeg:-af loudnorm=I=-14:TP=-1.5:LRA=11",
+                "--postprocessor-args", "ffmpeg:-af loudnorm=I=-14:TP=-1.5:LRA=11 -ar 44100",
                 "-o", mp3.toString(),
+                "--",
                 track.location()
         ));
 
@@ -110,12 +112,24 @@ public class YtDlpAudioService {
             Files.move(mp3, output, StandardCopyOption.REPLACE_EXISTING);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            process.destroyForcibly();
+            destroyTree(process);
             throw new IOException("Download interrupted.", e);
         } finally {
-            if (process.isAlive()) {
-                process.destroyForcibly();
-            }
+            destroyTree(process);
+            try { Files.deleteIfExists(mp3); } catch (IOException ignored) {}
+            // yt-dlp may leave partial/intermediate files next to target.
+            try {
+                Path parentDir = mp3.getParent();
+                String base = mp3.getFileName().toString();
+                if (parentDir != null && Files.isDirectory(parentDir)) {
+                    try (var stream = Files.list(parentDir)) {
+                        stream.filter(p -> {
+                            String n = p.getFileName().toString();
+                            return n.startsWith(base) && !n.equals(output.getFileName().toString());
+                        }).forEach(p -> { try { Files.deleteIfExists(p); } catch (IOException ignored) {} });
+                    }
+                }
+            } catch (IOException ignored) {}
         }
     }
 
@@ -167,6 +181,24 @@ public class YtDlpAudioService {
         return clean.length() > 400 ? clean.substring(clean.length() - 400) : clean;
     }
 
+    private static void destroyTree(Process process) {
+        if (process == null) return;
+        try {
+            process.descendants().forEach(ph -> {
+                try { ph.destroyForcibly(); } catch (Exception ignored) {}
+            });
+        } catch (Exception ignored) {}
+        try { process.destroy(); } catch (Exception ignored) {}
+        try {
+            if (!process.waitFor(2, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                process.waitFor(2, TimeUnit.SECONDS);
+            }
+        } catch (Exception ignored) {
+            try { process.destroyForcibly(); } catch (Exception ignored2) {}
+        }
+    }
+
     private static final class ProcessStream extends FilterInputStream {
         private final Process process;
 
@@ -180,7 +212,7 @@ public class YtDlpAudioService {
             try {
                 super.close();
             } finally {
-                process.destroy();
+                destroyTree(process);
             }
         }
     }

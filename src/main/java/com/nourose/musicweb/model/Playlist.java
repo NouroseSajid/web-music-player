@@ -42,6 +42,13 @@ public final class Playlist {
         this.trackIds = trackIds == null ? new ArrayList<>() : new ArrayList<>(trackIds);
     }
 
+    /** Defensive copy for snapshots/serialization. */
+    public Playlist copy() {
+        Playlist p = new Playlist(id, name);
+        p.setTrackIds(trackIds);
+        return p;
+    }
+
     public void addTrack(String trackId) {
         if (!trackIds.contains(trackId)) {
             trackIds.add(trackId);

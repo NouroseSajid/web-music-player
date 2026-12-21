@@ -127,6 +127,9 @@ public record Track(
     /**
      * Used to auto-link a YouTube playlist entry to a local file. Tokens are
      * unique and sorted so "Artist - Song" and "Song - Artist" still match.
+     *
+     * <p>Keep numbers/version markers (live/remix/cover/acoustic) to avoid
+     * collapsing distinct recordings; strip common upload-noise words only.
      */
     public String fingerprint() {
         String base = ((artist == null ? "" : artist + " ") + (title == null ? "" : title))
@@ -134,8 +137,7 @@ public record Track(
         base = base.replaceAll("\\([^)]*\\)", " ")
                 .replaceAll("\\[[^]]*\\]", " ")
                 .replaceAll("[^\\p{L}\\p{N}]+", " ")
-                .replaceAll("\\b\\d+\\b", " ")
-                .replaceAll("\\b(official|video|audio|lyrics|lyric|hd|hq|mv|full|song|music|visualizer|cover|local|documentary|interview|live|acoustic|remix|version|album|track|feat|ft)\\b", " ")
+                .replaceAll("\\b(official|video|audio|lyrics|lyric|hd|hq|mv|full|song|music|visualizer|local|documentary|interview|feat|ft|topic)\\b", " ")
                 .replaceAll("\\s+", " ")
                 .trim();
         if (base.isBlank()) {

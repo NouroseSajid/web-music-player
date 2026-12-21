@@ -107,8 +107,9 @@ public class ControlService {
         if (keyMatches(key)) {
             promoteLocked(id);
         }
-        publish();
-        return snapshotFor(id);
+        ControlState mine = snapshotFor(id);
+        publishAsync();
+        return mine;
     }
 
     /** Owner-key reclaim. Wrong keys are rejected before anything changes. */
@@ -119,8 +120,9 @@ public class ControlService {
         String id = normalizeId(clientId);
         touchLocked(id, null);
         promoteLocked(id);
-        publish();
-        return snapshotFor(id);
+        ControlState mine = snapshotFor(id);
+        publishAsync();
+        return mine;
     }
 
     public synchronized ControlState release(String clientId) {
@@ -129,8 +131,9 @@ public class ControlService {
         }
         masterId = null;
         masterDisconnectedAt = null;
-        publish();
-        return snapshotFor(normalizeId(clientId));
+        ControlState mine = snapshotFor(normalizeId(clientId));
+        publishAsync();
+        return mine;
     }
 
     /** A listener asks for the seat. Control is granted immediately. */
@@ -141,8 +144,9 @@ public class ControlService {
             promoteLocked(id);
             LOG.info("{} took control immediately.", clients.get(id).label);
         }
-        publish();
-        return snapshotFor(id);
+        ControlState mine = snapshotFor(id);
+        publishAsync();
+        return mine;
     }
 
     public synchronized void ping(String clientId) {
@@ -159,36 +163,38 @@ public class ControlService {
         if (id.equals(masterId)) {
             masterDisconnectedAt = System.currentTimeMillis();
         }
-        publish();
+        publishAsync();
     }
 
     /** Demotes a disconnected master after the grace period, if enabled and not sticky. */
     @Scheduled(fixedDelay = 1000)
-    public synchronized void tick() {
-        long now = System.currentTimeMillis();
-        boolean changed = false;
+    public void tick() {
+        boolean changed;
+        synchronized (this) {
+            long now = System.currentTimeMillis();
+            changed = false;
 
-        if (!stickyMaster && autoDemote && masterId != null && masterDisconnectedAt != null
-                && now - masterDisconnectedAt >= graceMillis) {
-            masterId = null;
-            masterDisconnectedAt = null;
-            changed = true;
-            LOG.info("Master disconnected for {}s with no successor; station has no master.",
-                    graceMillis / 1000);
-        }
-
-        Iterator<Map.Entry<String, Client>> it = clients.entrySet().iterator();
-        while (it.hasNext()) {
-            Client client = it.next().getValue();
-            if (!client.connected && !client.id.equals(masterId)
-                    && now - client.lastSeen > STALE_CLIENT_MILLIS) {
-                it.remove();
+            if (!stickyMaster && autoDemote && masterId != null && masterDisconnectedAt != null
+                    && now - masterDisconnectedAt >= graceMillis) {
+                masterId = null;
+                masterDisconnectedAt = null;
                 changed = true;
+                LOG.info("Master disconnected for {}s with no successor; station has no master.",
+                        graceMillis / 1000);
+            }
+
+            Iterator<Map.Entry<String, Client>> it = clients.entrySet().iterator();
+            while (it.hasNext()) {
+                Client client = it.next().getValue();
+                if (!client.connected && !client.id.equals(masterId)
+                        && now - client.lastSeen > STALE_CLIENT_MILLIS) {
+                    it.remove();
+                    changed = true;
+                }
             }
         }
-
         if (changed) {
-            publish();
+            publishAsync();
         }
     }
 
@@ -214,8 +220,13 @@ public class ControlService {
                 ? System.currentTimeMillis() : null;
     }
 
-    private void publish() {
-        events.publishControl(this::snapshotFor);
+    /** Publish control state outside the control lock. */
+    private void publishAsync() {
+        events.publishControl(clientId -> {
+            synchronized (ControlService.this) {
+                return snapshotFor(clientId);
+            }
+        });
     }
 
     private ControlState snapshotFor(String clientId) {

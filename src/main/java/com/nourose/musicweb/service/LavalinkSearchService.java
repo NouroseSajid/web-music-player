@@ -47,9 +47,15 @@ public class LavalinkSearchService {
         String source = sourceType == null ? "YOUTUBE" : sourceType.toUpperCase(Locale.ROOT);
         String normalizedSource = "SOUNDCLOUD".equals(source) ? "SOUNDCLOUD" : "YOUTUBE";
         String prefix = "SOUNDCLOUD".equals(normalizedSource) ? "scsearch:" : "ytsearch:";
-        String identifier = query.regionMatches(true, 0, "http", 0, 4)
-                ? query
-                : prefix + query;
+        String identifier;
+        if (query.regionMatches(true, 0, "http", 0, 4)) {
+            if (!isAllowedRemoteUrl(query)) {
+                throw new IllegalArgumentException("Only YouTube/SoundCloud URLs are supported.");
+            }
+            identifier = query;
+        } else {
+            identifier = prefix + query;
+        }
 
         HttpUrl url = HttpUrl.parse(baseUri + "/v4/loadtracks")
                 .newBuilder()
@@ -66,7 +72,7 @@ public class LavalinkSearchService {
             }
             String body = response.body().string();
             if (!response.isSuccessful()) {
-                throw new IllegalStateException("Lavalink returned " + response.code() + ": " + body);
+                throw new IllegalStateException("Search service unavailable (HTTP " + response.code() + ").");
             }
             JsonNode root = mapper.readTree(body);
             String loadType = root.path("loadType").asText("");
@@ -98,7 +104,26 @@ public class LavalinkSearchService {
             }
             return List.copyOf(tracks);
         } catch (IOException e) {
-            throw new IllegalStateException("Could not reach Lavalink: " + e.getMessage(), e);
+            throw new IllegalStateException("Could not reach search service.", e);
+        }
+    }
+
+    private static boolean isAllowedRemoteUrl(String url) {
+        try {
+            java.net.URI uri = java.net.URI.create(url.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null) return false;
+            host = host.toLowerCase(Locale.ROOT);
+            return host.equals("youtu.be")
+                    || host.equals("youtube.com") || host.endsWith(".youtube.com")
+                    || host.equals("music.youtube.com")
+                    || host.equals("soundcloud.com") || host.endsWith(".soundcloud.com");
+        } catch (Exception e) {
+            return false;
         }
     }
 

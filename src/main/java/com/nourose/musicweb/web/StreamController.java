@@ -6,6 +6,8 @@ import com.nourose.musicweb.service.LibraryService;
 import com.nourose.musicweb.service.YtDlpAudioService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -16,6 +18,8 @@ import java.nio.file.Path;
 
 @Controller
 public class StreamController {
+
+    private static final Logger LOG = LoggerFactory.getLogger(StreamController.class);
 
     private final LibraryService library;
     private final AudioStreamService audio;
@@ -53,9 +57,13 @@ public class StreamController {
         try (InputStream in = ytDlp.openStream(track)) {
             response.setStatus(HttpServletResponse.SC_OK);
             response.setContentType(playbackContentType(track));
+            response.setHeader("X-Content-Type-Options", "nosniff");
             in.transferTo(response.getOutputStream());
         } catch (Exception e) {
-            response.sendError(HttpServletResponse.SC_BAD_GATEWAY, "Remote source unavailable.");
+            LOG.warn("Live stream fallback failed for track {} ({}): {}", track.id(), track.title(), e.toString());
+            if (!response.isCommitted()) {
+                response.sendError(HttpServletResponse.SC_BAD_GATEWAY, "Remote source unavailable.");
+            }
         }
     }
 

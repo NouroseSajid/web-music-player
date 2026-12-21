@@ -27,8 +27,9 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(IllegalStateException.class)
     public ResponseEntity<Map<String, String>> conflict(IllegalStateException e) {
+        LOG.warn("Request conflict: {}", e.getMessage());
         return ResponseEntity.status(HttpStatus.CONFLICT)
-                .body(Map.of("error", message(e.getMessage(), "Conflict")));
+                .body(Map.of("error", "Request could not be completed."));
     }
 
     /** Keeps 401/403/404 responses JSON so the browser can show a clean message. */

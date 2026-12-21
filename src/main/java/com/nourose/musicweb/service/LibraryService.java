@@ -40,6 +40,9 @@ public class LibraryService {
     /** Ad-hoc search results not yet used (played/queued/added). Bounded and never saved. */
     private final Map<String, Track> previewTracks = new LinkedHashMap<>();
 
+    private volatile boolean dirty;
+    private volatile long lastSaveAt;
+
     public LibraryService(@Value("${musicweb.data-dir:./data}") String dataDir, ObjectMapper mapper) {
         this.dataDir = Path.of(dataDir).toAbsolutePath().normalize();
         this.musicDir = this.dataDir.resolve("music").normalize();
@@ -57,10 +60,26 @@ public class LibraryService {
     }
 
     private void load() throws IOException {
-        if (!Files.exists(libraryFile)) {
+        Path source = Files.exists(libraryFile)
+                ? libraryFile
+                : libraryFile.resolveSibling(libraryFile.getFileName().toString() + ".bak");
+        if (!Files.exists(source)) {
             return;
         }
-        LibraryFile saved = mapper.readValue(libraryFile.toFile(), LibraryFile.class);
+        LibraryFile saved;
+        try {
+            saved = mapper.readValue(source.toFile(), LibraryFile.class);
+        } catch (Exception e) {
+            if (!source.equals(libraryFile)) {
+                throw e instanceof IOException io ? io : new IOException("Could not read backup library.", e);
+            }
+            Path bak = libraryFile.resolveSibling(libraryFile.getFileName().toString() + ".bak");
+            if (Files.exists(bak)) {
+                saved = mapper.readValue(bak.toFile(), LibraryFile.class);
+            } else {
+                throw e instanceof IOException io ? io : new IOException("Could not read library.", e);
+            }
+        }
         boolean resetStaleQueued = false;
         if (saved.tracks() != null) {
             for (Track track : saved.tracks()) {
@@ -85,13 +104,40 @@ public class LibraryService {
     }
 
     public synchronized void save() throws IOException {
-        LibraryFile data = new LibraryFile(new ArrayList<>(tracks.values()), new ArrayList<>(playlists.values()));
+        LibraryFile data = new LibraryFile(new ArrayList<>(tracks.values()),
+                playlists.values().stream().map(Playlist::copy).toList());
         Path tmp = libraryFile.resolveSibling(libraryFile.getFileName().toString() + ".tmp");
+        Path bak = libraryFile.resolveSibling(libraryFile.getFileName().toString() + ".bak");
         mapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), data);
+        if (Files.exists(libraryFile)) {
+            try {
+                Files.copy(libraryFile, bak, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException ignored) {
+                // Best-effort backup.
+            }
+        }
         try {
             Files.move(tmp, libraryFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException atomicUnsupported) {
             Files.move(tmp, libraryFile, StandardCopyOption.REPLACE_EXISTING);
+        }
+        dirty = false;
+        lastSaveAt = System.currentTimeMillis();
+    }
+
+    /** Debounced save for hot-path updates (duration/play counts). */
+    private void saveSoon() {
+        dirty = true;
+        long now = System.currentTimeMillis();
+        if (now - lastSaveAt >= 15000) {
+            saveUnchecked();
+        }
+    }
+
+    @jakarta.annotation.PreDestroy
+    public synchronized void flushOnShutdown() {
+        if (dirty) {
+            saveUnchecked();
         }
     }
 
@@ -146,6 +192,11 @@ public class LibraryService {
         }
         if (contentType == null || contentType.isBlank()) {
             contentType = "application/octet-stream";
+        }
+        contentType = contentType.toLowerCase(Locale.ROOT).trim();
+        if (!isAllowedAudioContentType(contentType, extension)) {
+            try { Files.deleteIfExists(target); } catch (IOException ignored) {}
+            throw new IllegalArgumentException("Only audio uploads are allowed.");
         }
 
         String title = original.contains(".")
@@ -237,6 +288,23 @@ public class LibraryService {
 
     /** Adds or matches a remote track in memory; the caller is responsible for save(). */
     private Track addOrMatchRemoteLocked(Track remote) {
+        // 1) Exact same remote URL/id already known: reuse it (prevents duplicates/split play counts).
+        String remoteKey = remoteKey(remote);
+        if (remoteKey != null) {
+            for (Track existing : tracks.values()) {
+                if (remoteKey.equals(remoteKey(existing))) {
+                    Track merged = existing.withRemoteSource(remote.sourceType(), remote.location(),
+                            remote.title(), remote.artist(), remote.durationMillis(), remote.artworkUrl());
+                    if (merged != existing) {
+                        reindex(existing, merged);
+                        tracks.put(existing.id(), merged);
+                    }
+                    return tracks.get(existing.id());
+                }
+            }
+        }
+
+        // 2) Match to an existing local/cached file by conservative title/artist fingerprint.
         String matchId = findMatchId(remote);
         if (matchId != null) {
             Track local = tracks.get(matchId);
@@ -250,6 +318,35 @@ public class LibraryService {
         }
         tracks.put(remote.id(), remote);
         return remote;
+    }
+
+    private static String remoteKey(Track track) {
+        if (track == null || track.location() == null || track.location().isBlank()) return null;
+        String loc = track.location().trim();
+        String source = track.sourceType() == null ? "" : track.sourceType().trim().toUpperCase(Locale.ROOT);
+        // Normalize common YouTube URL shapes to stable video id key.
+        try {
+            java.net.URI uri = java.net.URI.create(loc);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            if (host.contains("youtu.be")) {
+                String p = uri.getPath();
+                if (p != null && p.length() > 1) return "YOUTUBE:" + p.substring(1);
+            }
+            if (host.contains("youtube.com")) {
+                String q = uri.getQuery();
+                if (q != null) {
+                    for (String part : q.split("&")) {
+                        int eq = part.indexOf('=');
+                        if (eq > 0 && "v".equals(part.substring(0, eq))) {
+                            return "YOUTUBE:" + java.net.URLDecoder.decode(part.substring(eq + 1), java.nio.charset.StandardCharsets.UTF_8);
+                        }
+                    }
+                }
+                String p = uri.getPath();
+                if (p != null && p.startsWith("/shorts/")) return "YOUTUBE:" + p.substring("/shorts/".length());
+            }
+        } catch (Exception ignored) {}
+        return source + ":" + loc;
     }
 
     private Path safeMusicPath(String fileName) {
@@ -270,6 +367,19 @@ public class LibraryService {
             throw new IllegalStateException("Cached file is missing.");
         }
         return path;
+    }
+
+    private static boolean isAllowedAudioContentType(String contentType, String extension) {
+        String ext = extension == null ? "" : extension.toLowerCase(Locale.ROOT);
+        java.util.Set<String> allowedExt = java.util.Set.of(
+                ".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".webm", ".mp4");
+        java.util.Set<String> allowedTypes = java.util.Set.of(
+                "audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/aac", "audio/x-m4a",
+                "audio/wav", "audio/x-wav", "audio/flac", "audio/ogg", "audio/opus",
+                "audio/webm", "video/mp4", "video/webm", "application/ogg");
+        if (allowedTypes.contains(contentType)) return true;
+        // Some browsers send generic types; allow only when extension is clearly audio.
+        return ("application/octet-stream".equals(contentType) || contentType.isBlank()) && allowedExt.contains(ext);
     }
 
     public Path cacheTempPath(String trackId) {
@@ -299,10 +409,13 @@ public class LibraryService {
 
     public synchronized Track updateDuration(String id, Long durationMillis) {
         Track old = requireTrack(id);
+        if (durationMillis == null || durationMillis <= 0 || durationMillis > 24L * 60 * 60 * 1000) {
+            return old;
+        }
         Track updated = old.withDuration(durationMillis);
         reindex(old, updated);
         tracks.put(id, updated);
-        saveUnchecked();
+        saveSoon();
         return updated;
     }
 
@@ -556,7 +669,15 @@ public class LibraryService {
     }
 
     public synchronized LibrarySnapshot snapshot() {
-        return new LibrarySnapshot(List.copyOf(tracks.values()), List.copyOf(playlists.values()));
+        List<Playlist> playlistCopies = new ArrayList<>(playlists.size());
+        for (Playlist p : playlists.values()) {
+            playlistCopies.add(p.copy());
+        }
+        return new LibrarySnapshot(List.copyOf(tracks.values()), List.copyOf(playlistCopies));
+    }
+
+    public synchronized Playlist getPlaylist(String id) {
+        return requirePlaylist(id).copy();
     }
 
     public synchronized Playlist requirePlaylist(String id) {

@@ -168,10 +168,7 @@ public class ApiController {
         requireMaster(clientId);
         library.ensurePersisted(trackId);
         library.addTrackToPlaylist(id, trackId);
-        return library.snapshot().playlists().stream()
-                .filter(p -> p.getId().equals(id))
-                .findFirst()
-                .orElseThrow();
+        return library.getPlaylist(id);
     }
 
     @PostMapping("/playlists/{id}/tracks/bulk")
@@ -183,10 +180,7 @@ public class ApiController {
             library.ensurePersisted(trackId);
         }
         library.addTracksToPlaylist(id, trackIds);
-        return library.snapshot().playlists().stream()
-                .filter(p -> p.getId().equals(id))
-                .findFirst()
-                .orElseThrow();
+        return library.getPlaylist(id);
     }
 
     @DeleteMapping("/playlists/{id}/tracks/{trackId}")
@@ -204,10 +198,7 @@ public class ApiController {
                                         @RequestParam int toIndex) throws IOException {
         requireMaster(clientId);
         library.moveTrackInPlaylist(id, fromIndex, toIndex);
-        return library.snapshot().playlists().stream()
-                .filter(p -> p.getId().equals(id))
-                .findFirst()
-                .orElseThrow();
+        return library.getPlaylist(id);
     }
 
     @DeleteMapping("/playlists/{id}")
@@ -319,10 +310,12 @@ public class ApiController {
     }
 
     @PostMapping("/player/seek")
-    public void seek(@RequestParam String clientId, @RequestParam long positionMillis) {
+    public void seek(@RequestParam String clientId,
+                     @RequestParam String token,
+                     @RequestParam long positionMillis) {
         requireMaster(clientId);
-        LOG.info("API /player/seek clientId={} positionMillis={}", clientId, positionMillis);
-        player.seek(positionMillis);
+        LOG.info("API /player/seek clientId={} token={} positionMillis={}", clientId, token, positionMillis);
+        player.seek(token, positionMillis);
     }
 
     @PostMapping("/player/playing")
@@ -342,17 +335,19 @@ public class ApiController {
 
     @PostMapping("/player/crossfade")
     public void crossfade(@RequestParam String clientId,
+                          @RequestParam String token,
                           @RequestParam long holdMillis) {
         requireMaster(clientId);
-        LOG.info("API /player/crossfade clientId={} holdMillis={}", clientId, holdMillis);
-        player.beginCrossfade(holdMillis);
+        LOG.info("API /player/crossfade clientId={} token={} holdMillis={}", clientId, token, holdMillis);
+        player.beginCrossfade(token, holdMillis);
     }
 
     @PostMapping("/player/report")
     public void report(@RequestParam String clientId,
+                       @RequestParam String token,
                        @RequestParam long positionMillis) {
         requireMaster(clientId);
-        player.reportPosition(positionMillis);
+        player.reportPosition(token, positionMillis);
     }
 
     @PostMapping("/tracks/{id}/duration")

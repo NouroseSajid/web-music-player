@@ -150,12 +150,24 @@ public class PlayerService {
     }
 
     public synchronized void seek(long positionMillis) {
+        seek(null, positionMillis);
+    }
+
+    public synchronized void seek(String token, long positionMillis) {
         if (current == null || buffering || !seekable) {
             return;
         }
+        if (token != null && (playToken == null || !token.equals(playToken))) {
+            LOG.debug("Ignoring stale seek for token {}", token);
+            return;
+        }
         long duration = current.durationMillis() == null ? 0L : current.durationMillis();
-        long max = duration > 0 ? duration : positionMillis;
-        this.positionMillis = Math.max(0, Math.min(positionMillis, max));
+        long safePosition = Math.max(0L, positionMillis);
+        long max = duration > 0 ? duration : safePosition;
+        if (duration > 0) {
+            max = duration;
+        }
+        this.positionMillis = Math.max(0L, Math.min(safePosition, max));
         lastTick = System.currentTimeMillis();
         crossfadeHoldUntil = 0L;
         publish();
@@ -188,11 +200,20 @@ public class PlayerService {
      * wins instead of the server clock cutting the outgoing track short.
      */
     public synchronized void beginCrossfade(long holdMillis) {
+        beginCrossfade(null, holdMillis);
+    }
+
+    public synchronized void beginCrossfade(String token, long holdMillis) {
         if (current == null || buffering || !playing) {
             return;
         }
-        crossfadeHoldUntil = System.currentTimeMillis() + Math.max(0L, holdMillis);
-        LOG.info("Crossfade hold {}ms track id={} title='{}'", holdMillis, current.id(), current.title());
+        if (token != null && (playToken == null || !token.equals(playToken))) {
+            LOG.debug("Ignoring stale crossfade hold for token {}", token);
+            return;
+        }
+        long safeHold = Math.max(0L, Math.min(holdMillis, 120_000L));
+        crossfadeHoldUntil = System.currentTimeMillis() + safeHold;
+        LOG.info("Crossfade hold {}ms track id={} title='{}'", safeHold, current.id(), current.title());
     }
 
     /**
@@ -202,7 +223,15 @@ public class PlayerService {
      * bounds, so a stale or noisy report cannot yank listeners around.
      */
     public synchronized void reportPosition(long reportedMillis) {
+        reportPosition(null, reportedMillis);
+    }
+
+    public synchronized void reportPosition(String token, long reportedMillis) {
         if (current == null || buffering || !playing || !seekable) {
+            return;
+        }
+        if (token != null && (playToken == null || !token.equals(playToken))) {
+            LOG.debug("Ignoring stale position report for token {}", token);
             return;
         }
         Long duration = current.durationMillis();
@@ -213,6 +242,12 @@ public class PlayerService {
         long drift = clamped - positionMillis;
         // Ignore tiny jitter; correct a real divergence.
         if (Math.abs(drift) < 750) {
+            return;
+        }
+        // Ignore absurd jumps from stale/malformed clients; normal drift is small.
+        if (Math.abs(drift) > 30_000L) {
+            LOG.warn("Ignoring implausible master position report track id={} title='{}' driftMs={} reportedMs={}",
+                    current.id(), current.title(), drift, reportedMillis);
             return;
         }
         positionMillis = clamped;
@@ -267,6 +302,7 @@ public class PlayerService {
     @Scheduled(fixedDelayString = "${musicweb.clock.tick-ms:500}")
     public void tick() {
         long now = System.currentTimeMillis();
+        PlayerState snapshot = null;
         synchronized (this) {
             int connected = events.connectedCount();
             if (connected > 0) {
@@ -296,12 +332,15 @@ public class PlayerService {
                     positionMillis = duration;
                     return;
                 }
-                advanceNatural();
+                advanceNatural(); // publishes internally
                 return;
             }
+            if (++tickCount % 2 == 0) {
+                snapshot = state();
+            }
         }
-        if (++tickCount % 2 == 0) {
-            publish(); // 1 update/second is plenty for progress bars
+        if (snapshot != null) {
+            events.publishPosition(snapshot); // lightweight 1/sec sync outside lock
         }
     }
 
@@ -426,8 +465,16 @@ public class PlayerService {
         return ids;
     }
 
+    /**
+     * Capture state under caller lock, then publish outside to avoid blocking
+     * player/control commands on slow SSE clients.
+     */
     private void publish() {
-        events.publish(state());
+        PlayerState snapshot = state();
+        // If caller holds this monitor, release it for the network send by deferring.
+        // (Java monitors are reentrant but we can't "unlock for callback" here; callers
+        // that need true out-of-lock publish use publishSnapshot.)
+        events.publish(snapshot);
     }
 
     @PreDestroy

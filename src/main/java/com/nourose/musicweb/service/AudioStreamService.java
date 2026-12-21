@@ -6,10 +6,12 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
 
 /** Serves local audio with byte-range support so <audio> can seek. */
 @Service
@@ -21,7 +23,7 @@ public class AudioStreamService {
                        HttpServletResponse response) throws IOException {
         long total = Files.size(file);
         long start = 0;
-        long end = total - 1;
+        long end = total <= 0 ? -1 : total - 1;
         boolean partial = false;
 
         String range = request.getHeader(HttpHeaders.RANGE);
@@ -53,7 +55,7 @@ public class AudioStreamService {
                     response.setStatus(HttpServletResponse.SC_REQUESTED_RANGE_NOT_SATISFIABLE);
                     return;
                 }
-                partial = start > 0 || end < total - 1;
+                partial = true; // includes bytes=0-
             } catch (NumberFormatException e) {
                 response.setHeader(HttpHeaders.CONTENT_RANGE, "bytes */" + total);
                 response.setStatus(HttpServletResponse.SC_REQUESTED_RANGE_NOT_SATISFIABLE);
@@ -61,9 +63,18 @@ public class AudioStreamService {
             }
         }
 
+        if (total <= 0) {
+            response.setStatus(HttpServletResponse.SC_OK);
+            response.setContentType(contentType);
+            response.setContentLengthLong(0);
+            return;
+        }
+
         long length = end - start + 1;
         response.setContentType(contentType);
         response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        response.setHeader("X-Content-Type-Options", "nosniff");
         response.setContentLengthLong(length);
 
         if (partial) {
@@ -77,20 +88,19 @@ public class AudioStreamService {
             return;
         }
 
-        try (InputStream in = Files.newInputStream(file);
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ);
              OutputStream out = response.getOutputStream()) {
-            if (start > 0 && in.skip(start) != start) {
-                throw new IOException("Could not skip to requested byte range.");
-            }
-            byte[] buffer = new byte[BUFFER_SIZE];
+            channel.position(start);
+            java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(BUFFER_SIZE);
             long remaining = length;
             while (remaining > 0) {
-                int toRead = (int) Math.min(buffer.length, remaining);
-                int read = in.read(buffer, 0, toRead);
+                buffer.clear();
+                buffer.limit((int) Math.min(buffer.capacity(), remaining));
+                int read = channel.read(buffer);
                 if (read < 0) {
                     break;
                 }
-                out.write(buffer, 0, read);
+                out.write(buffer.array(), 0, read);
                 remaining -= read;
             }
         }

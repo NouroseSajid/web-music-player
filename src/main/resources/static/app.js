@@ -74,7 +74,9 @@ if (![0, 5, 6, 8, 12].includes(crossfadeSeconds)) crossfadeSeconds = 6;
 let activeAudio = audio;
 let fadeAudio = audioNext;
 let fadeRaf = null;
-let fadeTrackId = null; // track id currently fading in on fadeAudio
+let fadeTimer = null;
+let fadeTrackId = null; // track id loading or fading in on fadeAudio
+let finishCrossfade = null; // completes the active fade (null until fadeAudio is playing)
 let userVolume = 1;
 
 const VIEWS = ['player', 'queue', 'library'];
@@ -638,6 +640,8 @@ function correctPosition(force) {
 
 function cancelCrossfade() {
   if (fadeRaf) { cancelAnimationFrame(fadeRaf); fadeRaf = null; }
+  if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null; }
+  finishCrossfade = null;
   fadeTrackId = null;
   suppressAudioEvents = true;
   fadeAudio.pause();
@@ -649,8 +653,7 @@ function cancelCrossfade() {
 }
 
 function startCrossfade(nextTrack) {
-  if (!crossfadeSeconds || !nextTrack || !state.playToken || fadeRaf) return;
-  if (fadeTrackId === nextTrack.id) return;
+  if (!crossfadeSeconds || !nextTrack || !state.playToken || fadeTrackId) return;
   // Next track must be cached/local to have a stable stream URL.
   const nextId = nextTrack.id;
   fadeTrackId = nextId;
@@ -661,23 +664,16 @@ function startCrossfade(nextTrack) {
     if (fadeTrackId !== nextId || !state.playing || localPaused) return;
     const from = activeAudio;
     const to = fadeAudio;
-    const start = performance.now();
     const ms = crossfadeSeconds * 1000;
     const oldId = loadedAudioId;
     const oldToken = state.playToken;
-    // Tell the server to hold its natural end-of-track advance while we fade,
-    // so it cannot cut the outgoing track short before our finished(offset) handoff.
-    if (isMaster() && oldToken) {
-      api('/api/player/crossfade', { clientId, holdMillis: ms + 1000 }).catch(() => {});
-    }
-    suppressAudioEvents = true;
-    const step = now => {
+    let startedAt = 0;
+    let hold = Promise.resolve();
+    const finish = () => {
       if (fadeTrackId !== nextId) return;
-      const t = Math.min(1, (now - start) / ms);
-      from.volume = Math.cos(t * Math.PI / 2) * userVolume;
-      to.volume = Math.sin(t * Math.PI / 2) * userVolume;
-      if (t < 1) { fadeRaf = requestAnimationFrame(step); return; }
-      fadeRaf = null;
+      if (fadeRaf) { cancelAnimationFrame(fadeRaf); fadeRaf = null; }
+      if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null; }
+      finishCrossfade = null;
       from.pause();
       from.volume = 0;
       to.volume = userVolume;
@@ -691,15 +687,38 @@ function startCrossfade(nextTrack) {
         // server to start its clock at that offset so listeners stay in sync.
         const playedMillis = Number.isFinite(to.currentTime)
           ? Math.max(0, Math.round(to.currentTime * 1000)) : 0;
-        api('/api/player/finished', { clientId, token: oldToken, positionMillis: playedMillis }).catch(() => {});
+        hold.then(() => api('/api/player/finished', { clientId, token: oldToken, positionMillis: playedMillis })).catch(() => {});
       }
+    };
+    const step = now => {
+      if (fadeTrackId !== nextId) { fadeRaf = null; return; }
+      const t = Math.min(1, (now - startedAt) / ms);
+      from.volume = Math.cos(t * Math.PI / 2) * userVolume;
+      to.volume = Math.sin(t * Math.PI / 2) * userVolume;
+      if (t < 1) { fadeRaf = requestAnimationFrame(step); return; }
+      fadeRaf = null;
+      finish();
     };
     to.play().then(() => {
       if (fadeTrackId !== nextId) { to.pause(); return; }
+      if (!state.playing || localPaused || state.playToken !== oldToken) { cancelCrossfade(); return; }
+      startedAt = performance.now();
+      suppressAudioEvents = true;
+      // Tell the server to hold its natural end-of-track advance once playback
+      // has actually started, so a slow stream load cannot outlast the hold.
+      if (isMaster() && oldToken) {
+        hold = api('/api/player/crossfade', { clientId, token: oldToken, holdMillis: ms + 2000 }).catch(() => {});
+      }
+      finishCrossfade = finish;
+      // rAF pauses in hidden tabs; finish now so audio and the server stay in sync.
+      if (document.visibilityState !== 'visible') { finish(); return; }
       fadeRaf = requestAnimationFrame(step);
+      fadeTimer = setTimeout(() => { finish(); }, ms + 250);
     }).catch(() => {
       if (fadeTrackId === nextId) {
         fadeTrackId = null;
+        finishCrossfade = null;
+        if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null; }
         to.pause();
         to.volume = 0;
         from.volume = userVolume;
@@ -734,10 +753,10 @@ function updateMediaSession() {
 }
 
 function seekBy(seconds) {
-  if (!isMaster() || !state.seekable || !loadedAudioId) return;
+  if (!isMaster() || !state.seekable || !loadedAudioId || !state.playToken) return;
   cancelCrossfade();
   const target = Math.max(0, audioForCurrent().currentTime + seconds);
-  api('/api/player/seek', { clientId, positionMillis: Math.round(target * 1000) })
+  api('/api/player/seek', { clientId, token: state.playToken, positionMillis: Math.round(target * 1000) })
     .catch(() => {});
 }
 
@@ -769,9 +788,9 @@ function setupMediaSession() {
     seekbackward: details => seekBy(-(details.seekOffset || 10)),
     seekforward: details => seekBy(details.seekOffset || 10),
     seekto: details => {
-      if (isMaster() && Number.isFinite(details.seekTime)) {
+      if (isMaster() && Number.isFinite(details.seekTime) && state.playToken) {
         cancelCrossfade();
-        api('/api/player/seek', { clientId, positionMillis: Math.round(details.seekTime * 1000) })
+        api('/api/player/seek', { clientId, token: state.playToken, positionMillis: Math.round(details.seekTime * 1000) })
           .catch(() => {});
       }
     },
@@ -824,7 +843,7 @@ function renderPlayer() {
     // Use trackId (not playbackId) so a crossfade handoff still matches while
     // the server briefly reports buffering=true for the track we already loaded.
     const alreadyThere = curSrc.includes(encodeURIComponent(trackId));
-    const fadingIn = fadeRaf && fadeTrackId === trackId;
+    const fadingIn = !!finishCrossfade && fadeTrackId === trackId;
     if (fadingIn || alreadyThere) {
       loadedAudioId = trackId;
       if (alreadyThere && state.seekable && !state.buffering) {
@@ -841,7 +860,7 @@ function renderPlayer() {
       const nearEnd = remaining <= crossfadeSeconds + 1.5;
       const canFade = crossfadeSeconds > 0 && state.playing && !localPaused
         && activeAudio.hasAttribute('src') && !activeAudio.paused && !state.buffering
-        && nearEnd;
+        && document.visibilityState === 'visible' && nearEnd;
       if (canFade) {
         // Preemptive near-end transition; otherwise prefer a clean switch.
         suppressAudioEvents = true;
@@ -878,9 +897,9 @@ function renderPlayer() {
   }
   if (!state.playing) {
     localPaused = false;
-    if (fadeRaf) cancelCrossfade();
+    if (fadeRaf || fadeTrackId) cancelCrossfade();
   }
-  if (state.buffering && fadeRaf) cancelCrossfade();
+  if (state.buffering && (fadeRaf || fadeTrackId)) cancelCrossfade();
   updateListenPrompt();
   updateMediaSession();
   renderQueue();
@@ -1281,7 +1300,8 @@ qs('key-release').addEventListener('click', async () => {
 });
 
 function maybeStartCrossfade() {
-  if (!isMaster() || fadeRaf || !crossfadeSeconds || !state.playing || localPaused) return;
+  if (!isMaster() || fadeRaf || fadeTrackId || !crossfadeSeconds || !state.playing || localPaused) return;
+  if (document.visibilityState !== 'visible') return;
   if (!state.queue.length || !state.current || state.buffering || !state.playToken) return;
   const el = audioForCurrent();
   if (!Number.isFinite(el.duration) || el.duration <= 0) return;
@@ -1326,8 +1346,8 @@ function onSeeked(event) {
   if (event.target !== activeAudio || suppressAudioEvents) return;
   const el = event.target;
   if (isMaster()) {
-    if (loadedAudioId) {
-      api('/api/player/seek', { clientId, positionMillis: Math.round(el.currentTime * 1000) })
+    if (loadedAudioId && state.playToken) {
+      api('/api/player/seek', { clientId, token: state.playToken, positionMillis: Math.round(el.currentTime * 1000) })
         .catch(console.error);
     }
     return;
@@ -1465,6 +1485,10 @@ document.addEventListener('visibilitychange', () => {
       correctPosition(true);
       tryPlay(true);
     }
+  } else if (finishCrossfade) {
+    // rAF is paused while hidden; complete the fade and the server handoff now.
+    console.log('[music] visibilitychange finishing active crossfade');
+    finishCrossfade();
   }
 });
 
@@ -1491,11 +1515,11 @@ setInterval(() => {
 // drifting apart and the server advancing tracks early). The master's own audio
 // is never snapped, so it never skips.
 setInterval(() => {
-  if (!isMaster() || !state.playing || !state.seekable || !loadedAudioId) return;
-  if (fadeRaf || switchingTrack) return;
+  if (!isMaster() || !state.playing || !state.seekable || !loadedAudioId || !state.playToken) return;
+  if (fadeTrackId || switchingTrack) return;
   const el = audioForCurrent();
   if (!el || !Number.isFinite(el.currentTime)) return;
-  api('/api/player/report', { clientId, positionMillis: Math.round(el.currentTime * 1000) })
+  api('/api/player/report', { clientId, token: state.playToken, positionMillis: Math.round(el.currentTime * 1000) })
     .catch(() => {});
 }, 1500);
 
@@ -1514,6 +1538,24 @@ stream.addEventListener('state', event => {
   renderQueue();
   renderProgress();
   // Master seeked: pull listeners to the new spot right away.
+  if (jumped) { cancelCrossfade(); if (!isMaster()) correctPosition(true); }
+});
+stream.addEventListener('position', event => {
+  const p = JSON.parse(event.data);
+  // Ignore stale position events from a previous track/token.
+  if (p.playToken && state.playToken && p.playToken !== state.playToken) return;
+  if (p.currentId && state.current && p.currentId !== state.current.id) return;
+  const previousPosition = state.positionMillis || 0;
+  const previousUpdatedAt = state.updatedAt || Date.now();
+  state.playing = !!p.playing;
+  state.buffering = !!p.buffering;
+  state.seekable = !!p.seekable;
+  state.positionMillis = p.positionMillis || 0;
+  state.durationMillis = p.durationMillis || state.durationMillis || 0;
+  state.updatedAt = p.updatedAt || Date.now();
+  const expected = previousPosition + Math.max(0, (state.updatedAt || Date.now()) - previousUpdatedAt);
+  const jumped = Math.abs((state.positionMillis || 0) - expected) > 3000;
+  renderProgress();
   if (jumped) { cancelCrossfade(); if (!isMaster()) correctPosition(true); }
 });
 stream.addEventListener('control', event => applyControl(JSON.parse(event.data)));
