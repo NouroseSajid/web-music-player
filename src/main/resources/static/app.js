@@ -1553,6 +1553,7 @@ stream.addEventListener('position', event => {
   state.positionMillis = p.positionMillis || 0;
   state.durationMillis = p.durationMillis || state.durationMillis || 0;
   state.updatedAt = p.updatedAt || Date.now();
+  stateReceivedAt = performance.now(); // critical: serverPosition() uses this baseline
   const expected = previousPosition + Math.max(0, (state.updatedAt || Date.now()) - previousUpdatedAt);
   const jumped = Math.abs((state.positionMillis || 0) - expected) > 3000;
   renderProgress();

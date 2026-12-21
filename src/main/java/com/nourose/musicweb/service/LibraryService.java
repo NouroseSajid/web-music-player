@@ -267,6 +267,19 @@ public class LibraryService {
             save();
             return stored;
         }
+        String remoteKey = remoteKey(remote);
+        if (remoteKey != null) {
+            for (Track existing : tracks.values()) {
+                if (remoteKey.equals(remoteKey(existing))) {
+                    return existing;
+                }
+            }
+            for (Track existing : previewTracks.values()) {
+                if (remoteKey.equals(remoteKey(existing))) {
+                    return existing;
+                }
+            }
+        }
         String matchId = findMatchId(remote);
         if (matchId != null) {
             Track local = tracks.get(matchId);
@@ -399,12 +412,30 @@ public class LibraryService {
 
     /** Persist a track that may have been added as a non-persisted search preview. */
     public synchronized void ensurePersisted(String id) throws IOException {
-        requireTrack(id);
-        Track preview = previewTracks.remove(id);
-        if (preview != null) {
-            tracks.put(id, preview);
-            save(); // Only a promoted preview changes library.json; skip redundant writes.
+        Track existing = tracks.get(id);
+        if (existing != null) {
+            return;
         }
+        Track preview = previewTracks.remove(id);
+        if (preview == null) {
+            throw new IllegalArgumentException("Unknown track: " + id);
+        }
+        // Dedupe by remote key at promotion time (same URL from different preview IDs).
+        String key = remoteKey(preview);
+        if (key != null) {
+            for (Track t : tracks.values()) {
+                if (key.equals(remoteKey(t))) {
+                    // Existing canonical track already present; keep preview id as alias by
+                    // not persisting a duplicate. Callers that then require this exact id
+                    // would fail, so only dedupe when we can safely return.
+                    // (Search now returns existing IDs via remoteKey lookup.)
+                    previewTracks.put(id, preview); // restore
+                    return;
+                }
+            }
+        }
+        tracks.put(id, preview);
+        save(); // Only a promoted preview changes library.json; skip redundant writes.
     }
 
     public synchronized Track updateDuration(String id, Long durationMillis) {

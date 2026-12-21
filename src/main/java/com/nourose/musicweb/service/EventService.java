@@ -9,15 +9,16 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-import java.io.IOException;
-import java.util.List;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /** Server-Sent Events: pushes player + control changes to every open tab. */
@@ -25,22 +26,39 @@ import java.util.function.Function;
 public class EventService {
 
     private static final Logger LOG = LoggerFactory.getLogger(EventService.class);
-    private static final int MAX_PENDING_PER_CLIENT = 4;
+    private static final int MAX_PENDING_PER_CLIENT = 8;
 
-    private final List<SseEmitter> emitters = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<SseEmitter> emitters = new CopyOnWriteArrayList<>();
     private final Map<SseEmitter, String> clients = new ConcurrentHashMap<>();
     private final Map<SseEmitter, Runnable> closeCallbacks = new ConcurrentHashMap<>();
-    private final Map<SseEmitter, AtomicInteger> pending = new ConcurrentHashMap<>();
+    private final Map<SseEmitter, ClientOutbox> outboxes = new ConcurrentHashMap<>();
     private final ExecutorService sender = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "music-sse-send");
         t.setDaemon(true);
         return t;
     });
 
+    private static final class OutMsg {
+        final String name;
+        final Object data;
+        final boolean comment;
+        OutMsg(String name, Object data, boolean comment) {
+            this.name = name;
+            this.data = data;
+            this.comment = comment;
+        }
+    }
+
+    private static final class ClientOutbox {
+        final Deque<OutMsg> queue = new ArrayDeque<>();
+        final AtomicBoolean draining = new AtomicBoolean(false);
+        final AtomicReference<OutMsg> latestPosition = new AtomicReference<>();
+    }
+
     public SseEmitter subscribe(PlayerState initialState, String clientId, Runnable onClose) {
         SseEmitter emitter = new SseEmitter(0L);
         emitters.add(emitter);
-        pending.put(emitter, new AtomicInteger(0));
+        outboxes.put(emitter, new ClientOutbox());
         if (clientId != null) {
             clients.put(emitter, clientId);
         }
@@ -55,7 +73,7 @@ public class EventService {
 
         try {
             emitter.send(SseEmitter.event().name("state").data(initialState));
-        } catch (IOException e) {
+        } catch (Exception e) {
             drop(emitter);
         }
         return emitter;
@@ -63,11 +81,11 @@ public class EventService {
 
     public void publish(PlayerState state) {
         for (SseEmitter emitter : emitters) {
-            sendAsync(emitter, "state", state);
+            enqueue(emitter, new OutMsg("state", state, false), false);
         }
     }
 
-    /** Lightweight position sync (no queue payload). */
+    /** Lightweight position sync (no queue payload). Latest-wins/coalesced. */
     public void publishPosition(PlayerState state) {
         java.util.Map<String, Object> payload = java.util.Map.of(
                 "currentId", state.current() == null ? "" : state.current().id(),
@@ -79,8 +97,9 @@ public class EventService {
                 "durationMillis", state.durationMillis(),
                 "updatedAt", state.updatedAt()
         );
+        OutMsg msg = new OutMsg("position", payload, false);
         for (SseEmitter emitter : emitters) {
-            sendAsync(emitter, "position", payload);
+            enqueue(emitter, msg, true);
         }
     }
 
@@ -91,7 +110,12 @@ public class EventService {
             if (clientId == null) {
                 continue;
             }
-            sendAsync(emitter, "control", forClient.apply(clientId));
+            try {
+                ControlState payload = forClient.apply(clientId);
+                enqueue(emitter, new OutMsg("control", payload, false), false);
+            } catch (Exception e) {
+                drop(emitter);
+            }
         }
     }
 
@@ -104,62 +128,83 @@ public class EventService {
     @Scheduled(fixedDelay = 15000)
     public void heartbeat() {
         for (SseEmitter emitter : emitters) {
-            sendCommentAsync(emitter);
+            enqueue(emitter, new OutMsg(null, null, true), false);
         }
     }
 
-    private void sendAsync(SseEmitter emitter, String name, Object data) {
-        AtomicInteger counter = pending.get(emitter);
-        if (counter == null) {
-            return;
+    private void enqueue(SseEmitter emitter, OutMsg msg, boolean coalesceLatestPosition) {
+        ClientOutbox outbox = outboxes.get(emitter);
+        if (outbox == null) return;
+
+        synchronized (outbox) {
+            if (coalesceLatestPosition) {
+                outbox.latestPosition.set(msg);
+            } else {
+                if (outbox.queue.size() >= MAX_PENDING_PER_CLIENT) {
+                    LOG.warn("Dropping slow SSE client ({} pending state/control msgs).", outbox.queue.size());
+                    // Drop outside lock.
+                    outbox.queue.clear();
+                    outbox.latestPosition.set(null);
+                    drop(emitter);
+                    return;
+                }
+                outbox.queue.addLast(msg);
+            }
         }
-        int queued = counter.incrementAndGet();
-        if (queued > MAX_PENDING_PER_CLIENT) {
-            counter.decrementAndGet();
-            LOG.warn("Dropping slow SSE client ({} pending).", queued);
-            drop(emitter);
+        scheduleDrain(emitter, outbox);
+    }
+
+    private void scheduleDrain(SseEmitter emitter, ClientOutbox outbox) {
+        if (!outbox.draining.compareAndSet(false, true)) {
             return;
         }
         try {
-            sender.submit(() -> {
-                try {
-                    emitter.send(SseEmitter.event().name(name).data(data));
-                } catch (Exception e) {
-                    drop(emitter);
-                } finally {
-                    counter.decrementAndGet();
-                }
-            });
+            sender.submit(() -> drain(emitter, outbox));
         } catch (RejectedExecutionException e) {
-            counter.decrementAndGet();
+            outbox.draining.set(false);
             drop(emitter);
         }
     }
 
-    private void sendCommentAsync(SseEmitter emitter) {
-        AtomicInteger counter = pending.get(emitter);
-        if (counter == null) {
-            return;
-        }
-        int queued = counter.incrementAndGet();
-        if (queued > MAX_PENDING_PER_CLIENT) {
-            counter.decrementAndGet();
-            drop(emitter);
-            return;
-        }
+    private void drain(SseEmitter emitter, ClientOutbox outbox) {
         try {
-            sender.submit(() -> {
+            while (true) {
+                OutMsg next;
+                OutMsg position = null;
+                synchronized (outbox) {
+                    next = outbox.queue.pollFirst();
+                    if (next == null) {
+                        position = outbox.latestPosition.getAndSet(null);
+                    }
+                    if (next == null && position == null) {
+                        outbox.draining.set(false);
+                        // Re-check for race where item arrived before draining=false was visible.
+                        boolean hasMore;
+                        synchronized (outbox) {
+                            hasMore = !outbox.queue.isEmpty() || outbox.latestPosition.get() != null;
+                            if (hasMore && outbox.draining.compareAndSet(false, true)) {
+                                // continue loop
+                            } else {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                OutMsg toSend = next != null ? next : position;
                 try {
-                    emitter.send(SseEmitter.event().comment("keep-alive"));
+                    if (toSend.comment) {
+                        emitter.send(SseEmitter.event().comment("keep-alive"));
+                    } else {
+                        emitter.send(SseEmitter.event().name(toSend.name).data(toSend.data));
+                    }
                 } catch (Exception e) {
                     drop(emitter);
-                } finally {
-                    counter.decrementAndGet();
+                    return;
                 }
-            });
-        } catch (RejectedExecutionException e) {
-            counter.decrementAndGet();
-            drop(emitter);
+            }
+        } finally {
+            outbox.draining.set(false);
         }
     }
 
@@ -170,11 +215,11 @@ public class EventService {
      */
     private void drop(SseEmitter emitter) {
         if (!emitters.remove(emitter) && !clients.containsKey(emitter) && !closeCallbacks.containsKey(emitter)) {
-            pending.remove(emitter);
+            outboxes.remove(emitter);
             return;
         }
         emitters.remove(emitter);
-        pending.remove(emitter);
+        outboxes.remove(emitter);
         String clientId = clients.remove(emitter);
         Runnable callback = closeCallbacks.remove(emitter);
         try {
