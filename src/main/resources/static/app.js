@@ -48,8 +48,14 @@ let state = { current: null, playing: false, playToken: null, queue: [],
   positionMillis: 0, durationMillis: 0, updatedAt: Date.now(), buffering: false, seekable: false };
 let control = { role: 'SLAVE', serverNow: Date.now(), keyConfigured: false };
 let loadedAudioId = null;
+/** Play token of the track actually loaded in activeAudio (null while handing off). */
+let loadedToken = null;
 let suppressAudioEvents = false;
 let switchingTrack = false;
+/** Set after a crossfade finishes until the server state catches up with the new track. */
+let handoff = null;
+/** Track id whose crossfade load failed; fall back to a normal switch for it. */
+let crossfadeBlockedId = null;
 let needPositionFix = false;
 let wakeLock = null;
 let listenBlocked = false;
@@ -666,7 +672,9 @@ function startCrossfade(nextTrack) {
     const to = fadeAudio;
     const ms = crossfadeSeconds * 1000;
     const oldId = loadedAudioId;
-    const oldToken = state.playToken;
+    // Token of the outgoing audio, not necessarily the latest server state:
+    // the server may already have advanced into the incoming track.
+    const oldToken = loadedToken || state.playToken;
     let startedAt = 0;
     let hold = Promise.resolve();
     const finish = () => {
@@ -681,13 +689,23 @@ function startCrossfade(nextTrack) {
       fadeAudio = from;
       loadedAudioId = nextId;
       fadeTrackId = null;
+      switchingTrack = false;
       setTimeout(() => { suppressAudioEvents = false; }, 300);
       if (isMaster() && oldToken && state.playToken === oldToken && state.current?.id === oldId) {
         // The next track has already been audible during the fade; tell the
         // server to start its clock at that offset so listeners stay in sync.
         const playedMillis = Number.isFinite(to.currentTime)
           ? Math.max(0, Math.round(to.currentTime * 1000)) : 0;
+        // Until the matching server state arrives, renderPlayer must not treat
+        // the still-old state as authoritative and switch back to the old track.
+        loadedToken = null;
+        handoff = { token: oldToken, fromId: oldId, toId: nextId, at: Date.now() };
         hold.then(() => api('/api/player/finished', { clientId, token: oldToken, positionMillis: playedMillis })).catch(() => {});
+      } else if (state.current?.id === nextId) {
+        // Server already advanced into the incoming track; just adopt its token.
+        loadedToken = state.playToken || null;
+      } else {
+        loadedToken = null;
       }
     };
     const step = now => {
@@ -701,7 +719,15 @@ function startCrossfade(nextTrack) {
     };
     to.play().then(() => {
       if (fadeTrackId !== nextId) { to.pause(); return; }
-      if (!state.playing || localPaused || state.playToken !== oldToken) { cancelCrossfade(); return; }
+      // The fade is still valid if the server is either still on the outgoing
+      // track (preemptive fade) or has already advanced into the incoming one.
+      const stillOnOutgoing = state.playToken === oldToken && state.current?.id === oldId
+        && state.queue[0]?.track?.id === nextId;
+      const alreadyOnIncoming = state.current?.id === nextId;
+      if (!state.playing || localPaused || (!stillOnOutgoing && !alreadyOnIncoming)) {
+        cancelCrossfade();
+        return;
+      }
       startedAt = performance.now();
       suppressAudioEvents = true;
       // Tell the server to hold its natural end-of-track advance once playback
@@ -828,7 +854,18 @@ function renderPlayer() {
   // Never point the element at a song that is still downloading.
   const trackId = track ? track.id : null;
   const playbackId = track && !state.buffering && state.playToken ? track.id : null;
+  // A completed crossfade briefly outruns the server state (the /finished POST
+  // and its SSE broadcast are still in flight). Ignore that stale snapshot so
+  // the freshly faded-in audio is not paused and switched back to the old song.
+  if (handoff && (Date.now() - handoff.at > 8000 || state.playToken !== handoff.token
+      || state.current?.id !== handoff.fromId)) {
+    handoff = null;
+  }
+  if (playbackId && playbackId === loadedAudioId) {
+    loadedToken = state.playToken;
+  }
   if (!track) {
+    handoff = null;
     cancelCrossfade();
     if (activeAudio.hasAttribute('src')) {
       suppressAudioEvents = true;
@@ -838,15 +875,19 @@ function renderPlayer() {
       setTimeout(() => { suppressAudioEvents = false; }, 300);
     }
     loadedAudioId = null;
-  } else if (playbackId !== loadedAudioId) {
+    loadedToken = null;
+  } else if (!handoff && playbackId !== loadedAudioId) {
     const curSrc = activeAudio.getAttribute('src') || '';
     // Use trackId (not playbackId) so a crossfade handoff still matches while
     // the server briefly reports buffering=true for the track we already loaded.
     const alreadyThere = curSrc.includes(encodeURIComponent(trackId));
-    const fadingIn = !!finishCrossfade && fadeTrackId === trackId;
-    if (fadingIn || alreadyThere) {
+    const fadingIn = fadeTrackId === trackId;
+    if (fadingIn) {
+      // Crossfade into this track is loading or running; finish() owns the swap.
+    } else if (alreadyThere) {
       loadedAudioId = trackId;
-      if (alreadyThere && state.seekable && !state.buffering) {
+      loadedToken = state.playToken || null;
+      if (state.seekable && !state.buffering) {
         // Follow the authoritative position after a buffering/crossfade handoff.
         try { activeAudio.currentTime = Math.max(0, serverPosition() / 1000); } catch (_) { /* metadata not ready */ }
       }
@@ -860,12 +901,12 @@ function renderPlayer() {
       const nearEnd = remaining <= crossfadeSeconds + 1.5;
       const canFade = crossfadeSeconds > 0 && state.playing && !localPaused
         && activeAudio.hasAttribute('src') && !activeAudio.paused && !state.buffering
-        && document.visibilityState === 'visible' && nearEnd;
+        && document.visibilityState === 'visible' && nearEnd
+        && crossfadeBlockedId !== playbackId;
       if (canFade) {
         // Preemptive near-end transition; otherwise prefer a clean switch.
         suppressAudioEvents = true;
         switchingTrack = true;
-        loadedAudioId = playbackId;
         startCrossfade(track);
         setTimeout(() => { suppressAudioEvents = false; }, 1000);
         setTimeout(() => { switchingTrack = false; }, crossfadeSeconds * 1000 + 1000);
@@ -880,6 +921,7 @@ function renderPlayer() {
           needPositionFix = true;
         }
         loadedAudioId = playbackId;
+        loadedToken = playbackId ? state.playToken : null;
         setTimeout(() => { suppressAudioEvents = false; }, 1000);
         setTimeout(() => { if (!activeAudio.paused) switchingTrack = false; }, 4000);
       }
@@ -1442,13 +1484,26 @@ function onPause(event) {
 function onEnded(event) {
   if (event.target !== activeAudio) return;
   if (!isMaster() || !state.playToken || suppressAudioEvents) return;
-  if (fadeRaf) return; // crossfade will complete; server advances from master time
-  api('/api/player/finished', { clientId, token: state.playToken }).catch(console.error);
+  // A crossfade (loading or fading) owns the transition and reports the offset itself.
+  if (fadeTrackId || fadeRaf) return;
+  // Only report "finished" for the track whose audio actually ended. If the server
+  // already advanced to a new track/token, this ended event belongs to the old one.
+  if (!loadedToken || loadedToken !== state.playToken || loadedAudioId !== state.current?.id) return;
+  api('/api/player/finished', { clientId, token: loadedToken }).catch(console.error);
 }
 for (const el of [audio, audioNext]) {
   el.addEventListener('play', onPlay);
   el.addEventListener('pause', onPause);
   el.addEventListener('ended', onEnded);
+  el.addEventListener('error', () => {
+    if (el !== fadeAudio || !fadeTrackId) return;
+    // The incoming stream failed to load (missing/evicted file); fall back to
+    // a normal switch instead of leaving the crossfade stuck mid-handoff.
+    console.log('[music] crossfade load failed for %s; falling back to normal switch', fadeTrackId);
+    crossfadeBlockedId = fadeTrackId;
+    cancelCrossfade();
+    renderPlayer();
+  });
 }
 audio.addEventListener('timeupdate', () => { if (activeAudio === audio) { renderProgress(); maybeStartCrossfade(); } });
 audioNext.addEventListener('timeupdate', () => { if (activeAudio === audioNext) { renderProgress(); maybeStartCrossfade(); } });
@@ -1516,10 +1571,12 @@ setInterval(() => {
 // is never snapped, so it never skips.
 setInterval(() => {
   if (!isMaster() || !state.playing || !state.seekable || !loadedAudioId || !state.playToken) return;
-  if (fadeTrackId || switchingTrack) return;
+  if (fadeTrackId || switchingTrack || handoff) return;
+  // Only report for the audio that matches the server's current track/token.
+  if (!loadedToken || loadedToken !== state.playToken || loadedAudioId !== state.current?.id) return;
   const el = audioForCurrent();
   if (!el || !Number.isFinite(el.currentTime)) return;
-  api('/api/player/report', { clientId, token: state.playToken, positionMillis: Math.round(el.currentTime * 1000) })
+  api('/api/player/report', { clientId, token: loadedToken, positionMillis: Math.round(el.currentTime * 1000) })
     .catch(() => {});
 }, 1500);
 
@@ -1529,6 +1586,8 @@ stream.addEventListener('state', event => {
   const previousPosition = state.positionMillis || 0;
   const previousUpdatedAt = state.updatedAt || Date.now();
   const next = JSON.parse(event.data);
+  // Never let an older snapshot (e.g. from a reconnect race) overwrite a newer one.
+  if (next.updatedAt && state.updatedAt && next.updatedAt < state.updatedAt) return;
   setState(next);
   // Only a real server-side seek should force listeners to jump; normal clock
   // progress between two snapshots is not a jump.

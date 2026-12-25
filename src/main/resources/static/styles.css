@@ -132,6 +132,7 @@ button:active { transform: translateY(1px); }
 .item .row { flex: 1 1 100%; margin-bottom: 0; }
 .item .row select { flex: 1 1 100%; }
 .muted { color: var(--muted); }
+.muted.failed { color: #f0a0a0; }
 .small { font-size: 12px; }
 
 .badges { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }

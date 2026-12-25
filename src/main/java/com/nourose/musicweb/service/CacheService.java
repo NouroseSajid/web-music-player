@@ -96,10 +96,15 @@ public class CacheService {
         for (Track track : tracks) {
             if (track == null || track.isLocal() || track.hasCachedFile()) continue;
             queuedIds.add(track.id());
-            queueDownload(track.id(), true).exceptionally(e -> null);
         }
-        // One library save for the whole batch of prefetched/downloaded tracks.
+        if (queuedIds.isEmpty()) return;
+        // Mark QUEUED (one library save for the whole batch) before starting any
+        // download. Otherwise a download that fails immediately records FAILED
+        // and this later write would overwrite it back to a stuck QUEUED.
         markQueued(queuedIds);
+        for (String id : queuedIds) {
+            queueDownload(id, true).exceptionally(e -> null);
+        }
     }
 
     public long maxBytes() { return maxBytes; }

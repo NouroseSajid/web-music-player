@@ -54,17 +54,47 @@ public class StreamController {
             }
         }
 
+        if ("HEAD".equalsIgnoreCase(request.getMethod())) {
+            // Do not spawn yt-dlp just to probe a live fallback; the stream has no length.
+            response.setStatus(HttpServletResponse.SC_OK);
+            response.setContentType(playbackContentType(track));
+            response.setHeader("X-Content-Type-Options", "nosniff");
+            response.setHeader("Cache-Control", "no-store");
+            return;
+        }
+
         try (InputStream in = ytDlp.openStream(track)) {
             response.setStatus(HttpServletResponse.SC_OK);
             response.setContentType(playbackContentType(track));
             response.setHeader("X-Content-Type-Options", "nosniff");
+            response.setHeader("Cache-Control", "no-store");
             in.transferTo(response.getOutputStream());
         } catch (Exception e) {
+            if (isClientAbort(e)) {
+                // Normal when a listener seeks/skips/pauses a live stream.
+                LOG.debug("Live stream client disconnected for track {}: {}", track.id(), e.toString());
+                return;
+            }
             LOG.warn("Live stream fallback failed for track {} ({}): {}", track.id(), track.title(), e.toString());
             if (!response.isCommitted()) {
                 response.sendError(HttpServletResponse.SC_BAD_GATEWAY, "Remote source unavailable.");
             }
         }
+    }
+
+    private static boolean isClientAbort(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            String name = t.getClass().getSimpleName();
+            if (name.contains("ClientAbort") || name.contains("AsyncRequestNotUsable")) {
+                return true;
+            }
+            String message = t.getMessage();
+            if (message != null && (message.contains("Broken pipe")
+                    || message.contains("Connection reset") || message.contains("closed by"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Cached downloads are mp3; live YouTube is m4a; uploads keep their own type. */

@@ -182,6 +182,10 @@ public class YtDlpAudioService {
     }
 
     private static void destroyTree(Process process) {
+        destroyTree(process, 2000);
+    }
+
+    private static void destroyTree(Process process, long graceMillis) {
         if (process == null) return;
         try {
             process.descendants().forEach(ph -> {
@@ -190,10 +194,13 @@ public class YtDlpAudioService {
         } catch (Exception ignored) {}
         try { process.destroy(); } catch (Exception ignored) {}
         try {
-            if (!process.waitFor(2, TimeUnit.SECONDS)) {
+            if (!process.waitFor(graceMillis, TimeUnit.MILLISECONDS)) {
                 process.destroyForcibly();
-                process.waitFor(2, TimeUnit.SECONDS);
+                process.waitFor(graceMillis, TimeUnit.MILLISECONDS);
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            try { process.destroyForcibly(); } catch (Exception ignored) {}
         } catch (Exception ignored) {
             try { process.destroyForcibly(); } catch (Exception ignored2) {}
         }
@@ -212,7 +219,9 @@ public class YtDlpAudioService {
             try {
                 super.close();
             } finally {
-                destroyTree(process);
+                // Streams are closed on the servlet thread whenever a live listener
+                // seeks/skips (and on client disconnects); do not stall it for seconds.
+                destroyTree(process, 300);
             }
         }
     }

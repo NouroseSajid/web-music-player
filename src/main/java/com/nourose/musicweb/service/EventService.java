@@ -57,11 +57,7 @@ public class EventService {
 
     public SseEmitter subscribe(PlayerState initialState, String clientId, Runnable onClose) {
         SseEmitter emitter = new SseEmitter(0L);
-        emitters.add(emitter);
         outboxes.put(emitter, new ClientOutbox());
-        if (clientId != null) {
-            clients.put(emitter, clientId);
-        }
         if (onClose != null) {
             closeCallbacks.put(emitter, onClose);
         }
@@ -71,10 +67,16 @@ public class EventService {
         emitter.onTimeout(cleanup);
         emitter.onError(error -> cleanup.run());
 
-        try {
-            emitter.send(SseEmitter.event().name("state").data(initialState));
-        } catch (Exception e) {
-            drop(emitter);
+        // Queue the initial snapshot before the emitter becomes visible to
+        // publishers, so a broadcast can never overtake it and arrive before
+        // the older initial state on the client.
+        enqueue(emitter, new OutMsg("state", initialState, false), false);
+        if (!outboxes.containsKey(emitter)) {
+            return emitter; // dropped immediately (e.g. sender rejected during shutdown)
+        }
+        emitters.add(emitter);
+        if (clientId != null) {
+            clients.put(emitter, clientId);
         }
         return emitter;
     }

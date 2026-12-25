@@ -468,7 +468,7 @@ public class LibraryService {
 
     public synchronized boolean markCacheQueued(String id) throws IOException {
         Track old = requireTrack(id);
-        if (old.hasCachedFile() || "QUEUED".equalsIgnoreCase(old.cacheStatus())) {
+        if (old.isLocal() || old.hasCachedFile() || "QUEUED".equalsIgnoreCase(old.cacheStatus())) {
             return false;
         }
         Track updated = old.withCacheStatus("QUEUED");
@@ -485,7 +485,7 @@ public class LibraryService {
         boolean changed = false;
         for (String id : ids) {
             Track old = tracks.get(id);
-            if (old == null || old.hasCachedFile() || "QUEUED".equalsIgnoreCase(old.cacheStatus())) {
+            if (old == null || old.isLocal() || old.hasCachedFile() || "QUEUED".equalsIgnoreCase(old.cacheStatus())) {
                 continue;
             }
             tracks.put(id, old.withCacheStatus("QUEUED"));
