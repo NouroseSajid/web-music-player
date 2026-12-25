@@ -26,6 +26,40 @@ class TrackTest {
     }
 
     @Test
+    void fingerprintDropsNoiseBrackets() {
+        String plain = remote("Song", "Artist").fingerprint();
+        assertEquals(plain, remote("Song (Official Audio)", "Artist").fingerprint());
+        assertEquals(plain, remote("Song [HD]", "Artist").fingerprint());
+        assertEquals(plain, remote("Song (feat. Guest)", "Artist").fingerprint());
+    }
+
+    @Test
+    void fingerprintKeepsVersionMarkersInBrackets() {
+        String studio = remote("Song", "Artist").fingerprint();
+        for (String version : new String[]{"Live", "Remix", "Acoustic", "Cover", "Instrumental",
+                "Karaoke", "Demo", "Remastered 2011", "Slowed + Reverb", "8D Audio", "Extended Mix"}) {
+            assertNotEquals(studio, remote("Song (" + version + ")", "Artist").fingerprint(),
+                    "version marker should change the fingerprint: " + version);
+        }
+    }
+
+    @Test
+    void fingerprintTreatsDashAndBracketVersionsAlike() {
+        assertEquals(remote("Song (Live)", "Artist").fingerprint(),
+                remote("Song - Live", "Artist").fingerprint());
+        assertEquals(remote("Song (Live)", "Artist").fingerprint(),
+                remote("Song (Official Live Video)", "Artist").fingerprint());
+    }
+
+    @Test
+    void fingerprintDistinguishesDifferentVersions() {
+        assertNotEquals(remote("Song (Live)", "Artist").fingerprint(),
+                remote("Song (Remix)", "Artist").fingerprint());
+        assertNotEquals(remote("Song (Acoustic)", "Artist").fingerprint(),
+                remote("Song", "Artist").fingerprint());
+    }
+
+    @Test
     void localTrackHasReadyStatusAndPlaysItsOwnFile() {
         Track local = Track.local("l1", "Upload", "l1.mp3", "audio/mpeg");
         assertTrue(local.isLocal());

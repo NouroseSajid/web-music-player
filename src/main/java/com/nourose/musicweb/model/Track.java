@@ -3,6 +3,8 @@ package com.nourose.musicweb.model;
 import java.util.List;
 import java.util.Locale;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 
@@ -124,18 +126,43 @@ public record Track(
                 art);
     }
 
+    /** Parenthesised/bracketed segments, e.g. "(Official Video)" or "[HD]". */
+    private static final Pattern BRACKETS = Pattern.compile("\\(([^)]*)\\)|\\[([^]]*)]");
+
+    /**
+     * Words inside brackets that mark a distinct recording/version. Brackets
+     * containing one of these are kept; all other brackets are upload noise.
+     */
+    private static final Pattern VERSION_MARKER = Pattern.compile(
+            "\\b(live|remix|remixed|mix|edit|cover|acoustic|instrumental|karaoke|demo|unplugged"
+                    + "|session|remaster|remastered|slowed|reverb|sped|speed|nightcore|extended"
+                    + "|orchestra|orchestral|piano|lullaby|mashup|medley|reprise|mono|stereo"
+                    + "|8d|boosted|acapella)\\b");
+
     /**
      * Used to auto-link a YouTube playlist entry to a local file. Tokens are
      * unique and sorted so "Artist - Song" and "Song - Artist" still match.
      *
-     * <p>Keep numbers/version markers (live/remix/cover/acoustic) to avoid
-     * collapsing distinct recordings; strip common upload-noise words only.
+     * <p>Strips common upload-noise words and bracketed noise such as
+     * "(Official Video)" or "[HD]", but keeps version markers (live, remix,
+     * cover, acoustic, remastered, ...) so distinct recordings do not collapse
+     * into the same fingerprint and get auto-linked to the wrong file.
      */
     public String fingerprint() {
-        String base = ((artist == null ? "" : artist + " ") + (title == null ? "" : title))
+        String raw = ((artist == null ? "" : artist + " ") + (title == null ? "" : title))
                 .toLowerCase(Locale.ROOT);
-        base = base.replaceAll("\\([^)]*\\)", " ")
-                .replaceAll("\\[[^]]*\\]", " ")
+
+        // Drop noise brackets entirely; keep brackets that name a version.
+        Matcher brackets = BRACKETS.matcher(raw);
+        StringBuilder kept = new StringBuilder();
+        while (brackets.find()) {
+            String inner = brackets.group(1) != null ? brackets.group(1) : brackets.group(2);
+            String replacement = VERSION_MARKER.matcher(inner).find() ? " " + inner + " " : " ";
+            brackets.appendReplacement(kept, Matcher.quoteReplacement(replacement));
+        }
+        brackets.appendTail(kept);
+
+        String base = kept.toString()
                 .replaceAll("[^\\p{L}\\p{N}]+", " ")
                 .replaceAll("\\b(official|video|audio|lyrics|lyric|hd|hq|mv|full|song|music|visualizer|local|documentary|interview|feat|ft|topic)\\b", " ")
                 .replaceAll("\\s+", " ")
