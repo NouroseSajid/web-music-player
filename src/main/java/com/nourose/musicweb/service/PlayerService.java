@@ -361,7 +361,8 @@ public class PlayerService {
             // the station running through that gap; only freeze after a real
             // idle period so returning listeners do not jump into a song that
             // has been silently advancing for hours.
-            boolean idle = connected == 0 && nowMillis - lastConnectedAt >= idleFreezeMillis;
+            boolean idle = idleFreezeMillis > 0 && connected == 0
+                    && nowMillis - lastConnectedAt >= idleFreezeMillis;
             // Paused / still preparing / nobody listening: freeze the clock.
             if (!playing || buffering || current == null || idle) {
                 lastTick = nowMillis;

@@ -65,7 +65,7 @@ flowchart LR
 
 ## Key invariants
 
-- **Server-authoritative playback clock**: `PlayerService` owns current track, position, buffering, playToken, seek, and natural advance. Browser sends commands and reports ended/seek/duration; server decides state. The client extrapolates position with `performance.now()` from the moment a state arrives, never the device wall clock, so clock skew cannot break sync. The clock keeps running for `IDLE_FREEZE_SECONDS` (120s) after the last tab disconnects, then freezes until someone reconnects.
+- **Server-authoritative playback clock**: `PlayerService` owns current track, position, buffering, playToken, seek, and natural advance. Browser sends commands and reports ended/seek/duration; server decides state. The client extrapolates position with `performance.now()` from the moment a state arrives, never the device wall clock, so clock skew cannot break sync. By default `IDLE_FREEZE_SECONDS=0`, so the clock never freezes: the station keeps advancing through the queue with zero tabs connected, and a tab opened later joins the current song at its live position. Set it to a positive number of seconds to freeze after that long without listeners.
 - **Master/slave control**: `ControlService` gates mutating endpoints via `ApiController.requireMaster()`. New clients are listeners. Owner key (`MASTER_KEY`) can claim instantly; request grants control immediately (UI confirms first). The master is **not auto-demoted** by default (`MASTER_AUTO_DEMOTE=false`) because mobile background throttling drops pings/SSE and would remove control mid-playback; anyone can request control and the owner key always reclaims. `EventService.drop()` only calls `disconnect` when no other emitter for that client remains, so an SSE reconnect cannot demote a live master.
 - **Cache-before-play**: `PlayerService.prepare()` calls `CacheService.ensureReady()` before making a track playable; on cache failure it falls back to live stream with `seekable=false`.
 - **Background prefetch**: after a track becomes ready (and on every enqueue/move), `PlayerService` prefetches next 5 queue tracks through `CacheService.prefetch()`. `CacheService` uses two single-thread executors: playback-critical downloads never wait behind the paced background queue (background starts are ~8s apart; a background download needed by playback is promoted to the urgent executor). `prefetch()` marks tracks `QUEUED` *before* starting downloads so a fast failure cannot be overwritten back to a stuck `QUEUED`.
@@ -136,6 +136,7 @@ Server reads `web.env` via `ecosystem.config.cjs` and Spring properties:
 - `LAVALINK_PASSWORD`, `YTDLP_PATH`, `FFMPEG_PATH`.
 - `MASTER_GRACE_SECONDS` - disconnected master grace, default 3600.
 - `CLOCK_TICK_MS` - player clock tick, default 500ms in properties.
+- `IDLE_FREEZE_SECONDS` - freeze the clock after this long with zero listeners; default 0 (never freeze).
 - `musicweb.cache-threshold` - natural-finish caching threshold.
 
 ## Deploy
@@ -154,7 +155,8 @@ git add -A && git commit -m "..." && git push
 ## Known gotchas
 
 - Browser master can emit `pause` during track switches and at natural end; client ignores pause/play when switching/buffering/near-end/not-current track. This was the "only advances once" bug.
-- Mobile background throttling drops SSE and pings; the master is kept (no auto-demote) and the clock keeps running for `IDLE_FREEZE_SECONDS`, so locking the screen does not stop the station.
+- Mobile background throttling drops SSE and pings; the master is kept (no auto-demote) and the server clock never freezes by default (`IDLE_FREEZE_SECONDS=0`), so locking the screen or closing the tab does not stop the station. The client ignores `pause` while hidden, tries to resume an OS-induced hidden pause (`scheduleHiddenResume`, capped retries), sets Media Session metadata/playbackState, and resyncs on `visibilitychange`. Actual sound still requires a device with an open tab playing audio; with no tab, the station simply keeps progressing so the next tab joins live.
+- Server restarts still clear the in-memory queue/current track (no player-state persistence); only restart while idle unless the user accepts the reset.
 - Prefetch is paced: smoother, but a burst of uncached tracks is not instant. Playback-critical downloads bypass the background queue.
 - Cache eviction exists (`musicweb.cache-max-mb` / `CACHE_MAX_MB`, default 0 = off; `CacheService.evictIfNeeded`). Eviction is LRU: `StreamController` calls `CacheService.touch(trackId)` when serving a cached remote file, and `lastAccessMillis` uses `max(file mtime, last streamed)`, so recently played songs are evicted last. Download progress: `CacheService` keeps in-memory percentages parsed from `yt-dlp --newline` stdout, exposed at `GET /api/cache/progress`; master UI polls it every 1.5 s while tracks are `QUEUED`, updates badges in place (`data-progress-for`), and shows per-playlist "Downloading x of y" text. Playlist Download uses `LibraryService.markCacheQueuedAll` (one save). Playlist import uses `LibraryService.importTracksIntoPlaylist` (one save for the whole import).
 - `LavalinkSearchService` uses explicit OkHttp timeouts (5s connect / 20s read / 25s call) so a wedged Lavalink fails with "Could not reach search service." instead of hanging request threads.

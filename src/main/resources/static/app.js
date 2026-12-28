@@ -64,6 +64,9 @@ let playAttemptAt = 0;
 /** Timestamp of the most recent pause (API or native). Prevents tryPlay()
  * from immediately fighting a pause the user just issued. */
 let lastPauseAt = 0;
+let hiddenResumeTimer = null;
+let lastHiddenResumeAt = 0;
+let hiddenResumeAttempts = 0;
 // Position is extrapolated from a monotonic clock, not wall-clock time, so a
 // device with a wrong system clock still syncs to the server correctly.
 let stateReceivedAt = performance.now();
@@ -799,8 +802,12 @@ function setupMediaSession() {
       }
     },
     pause: () => {
-      if (isMaster()) api('/api/player/pause', { clientId }).catch(() => {});
-      else {
+      if (isMaster()) {
+        // Explicit user pause (lockscreen/headset controls): don't let the
+        // hidden-tab resume logic fight it before the server state arrives.
+        lastPauseAt = Date.now();
+        api('/api/player/pause', { clientId }).catch(() => {});
+      } else {
         // Listeners cannot pause; immediately resume so the station keeps playing.
         localPaused = false;
         correctPosition(true);
@@ -1467,10 +1474,19 @@ function onPause(event) {
     console.log('[music] onPause master ignored (not playing or no state)');
     return;
   }
-  // Mobile browsers pause media when backgrounded/locked; pausing the server
-  // here would stop the station for everyone. Resume sync on visibilitychange.
+  // Mobile browsers/OS may pause media when backgrounded/locked; pausing the
+  // server here would stop the station for everyone. Try to resume this
+  // device's audio in the background when the pause was not user-initiated;
+  // visibilitychange also resumes if the browser blocked background play.
   if (document.visibilityState !== 'visible') {
-    console.log('[music] onPause master ignored (page hidden, keeping station playing)');
+    if (state.playing && !localPaused && !switchingTrack && !el.ended && !nearEnd
+        && !state.buffering && loadedAudioId === state.current?.id
+        && Date.now() - lastPauseAt >= 1500) {
+      console.log('[music] onPause master hidden: scheduling local resume track=%s', state.current?.id);
+      scheduleHiddenResume();
+    } else {
+      console.log('[music] onPause master ignored (page hidden, keeping station playing)');
+    }
     return;
   }
   if (switchingTrack || el.ended || nearEnd || state.buffering || loadedAudioId !== state.current?.id) {
@@ -1510,6 +1526,27 @@ audioNext.addEventListener('timeupdate', () => { if (activeAudio === audioNext) 
 
 // ---- Keep-alive / sync ----------------------------------------------------
 
+function scheduleHiddenResume() {
+  if (hiddenResumeTimer) return;
+  if (Date.now() - lastHiddenResumeAt < 2000) return;
+  if (hiddenResumeAttempts >= 4) return;
+  hiddenResumeTimer = setTimeout(() => {
+    hiddenResumeTimer = null;
+    lastHiddenResumeAt = Date.now();
+    hiddenResumeAttempts += 1;
+    if (document.visibilityState === 'visible') return; // visibilitychange handles it
+    if (!state || !state.playing || localPaused || state.buffering) return;
+    if (!loadedAudioId || loadedAudioId !== state.current?.id) return;
+    if (switchingTrack || fadeTrackId || handoff) return;
+    const el = audioForCurrent();
+    if (el.paused && !el.ended && Date.now() - lastPauseAt >= 1500) {
+      console.log('[music] hidden pause: resuming audio track=%s', state.current?.id);
+      tryPlay(true);
+      updateMediaSession();
+    }
+  }, 300);
+}
+
 async function requestWakeLock() {
   if (!('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
   try {
@@ -1522,6 +1559,8 @@ async function requestWakeLock() {
 document.addEventListener('click', requestWakeLock, { once: true });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
+    hiddenResumeAttempts = 0;
+    if (hiddenResumeTimer) { clearTimeout(hiddenResumeTimer); hiddenResumeTimer = null; }
     requestWakeLock();
     api('/api/session/ping', { clientId }).catch(() => {});
     refreshLibraryIfChanged();

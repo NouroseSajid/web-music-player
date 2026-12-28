@@ -80,9 +80,13 @@ class PlayerServiceTest {
     }
 
     private PlayerState awaitReady(String expectedId) throws InterruptedException {
+        return awaitReady(player, expectedId);
+    }
+
+    private static PlayerState awaitReady(PlayerService service, String expectedId) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         while (System.nanoTime() < deadline) {
-            PlayerState state = player.state();
+            PlayerState state = service.state();
             if (!state.buffering() && state.current() != null
                     && expectedId.equals(state.current().id())) {
                 return state;
@@ -222,5 +226,30 @@ class PlayerServiceTest {
 
         assertEquals("a", player.state().current().id());
         assertEquals(0, player.state().positionMillis());
+    }
+
+    @Test
+    void stationKeepsAdvancingWithNoListenersWhenIdleFreezeDisabled() throws Exception {
+        when(events.connectedCount()).thenReturn(0);
+        PlayerService alwaysOn = new PlayerService(library, events, cache, 0, clock::get);
+        try {
+            Track a = local("a", 1000);
+            Track b = local("b", 2000);
+            tracks.put("a", a);
+            tracks.put("b", b);
+
+            alwaysOn.enqueue(a, InsertMode.NORMAL);
+            awaitReady(alwaysOn, "a");
+            alwaysOn.enqueue(b, InsertMode.NORMAL);
+
+            clock.addAndGet(10 * 60_000);
+            alwaysOn.tick();
+
+            assertEquals("b", alwaysOn.state().current().id());
+            awaitReady(alwaysOn, "b");
+            verify(library).recordPlay("a");
+        } finally {
+            alwaysOn.shutdown();
+        }
     }
 }
