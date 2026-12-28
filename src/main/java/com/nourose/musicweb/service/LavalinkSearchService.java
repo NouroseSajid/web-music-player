@@ -11,6 +11,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -20,7 +21,12 @@ import java.util.UUID;
 @Service
 public class LavalinkSearchService {
 
-    private final OkHttpClient http = new OkHttpClient();
+    // Explicit timeouts so a wedged Lavalink cannot hold request threads forever.
+    private final OkHttpClient http = new OkHttpClient.Builder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .readTimeout(Duration.ofSeconds(20))
+            .callTimeout(Duration.ofSeconds(25))
+            .build();
     private final ObjectMapper mapper;
     private final String baseUri;
     private final String password;

@@ -44,9 +44,10 @@ pm2 logs music-web
 
 ## Build locally
 ```bash
-mvn clean package
+mvn clean package   # compiles and runs the JUnit 5 test suite
 java -jar target/music-web.jar
 ```
+No Java/Maven on the Windows box: build and run tests on the server (`JAVA_HOME=/usr/lib/jvm/java-21-openjdk ~/tools/apache-maven-3.9.9/bin/mvn -B clean package`). Use `node --check` on `app.js`/`admin.js` after JS edits.
 
 ## Git / GitHub
 - Repo: `git@github.com:NouroseSajid/web-music-player.git` (private). The server's SSH key is already authorized as `NouroseSajid`, so commit/push from the server (there is no git/gh on the Windows box).
@@ -71,6 +72,7 @@ java -jar target/music-web.jar
 - `src/main/java/com/nourose/musicweb/service/YtDlpAudioService.java` — yt-dlp integration.
 - `src/main/java/com/nourose/musicweb/service/LavalinkSearchService.java` — search via Lavalink.
 - `src/main/java/com/nourose/musicweb/model/*` — `Track`, `PlayerState`, `ControlState`, `QueueEntry`, `Playlist`, etc.
+- `src/test/java/com/nourose/musicweb/**` — JUnit 5 + Mockito tests (`TrackTest`, `QueueServiceTest`, `LibraryServiceTest`, `CacheServiceTest`, `PlayerServiceTest`); `PlayerService` takes a package-private `LongSupplier` clock so tick/hold behavior is deterministic.
 
 ## Key behavior/gotchas (important)
 - **Server-authoritative playback:** server owns position/state; clients command/report. Listeners extrapolate with `performance.now()` (not wall clock).
@@ -79,16 +81,19 @@ java -jar target/music-web.jar
 - **Master is authoritative for play/pause:** master `onPlay` always posts `/api/player/play`, even when the local `state.playing` snapshot is still false. Do **not** re-add a `if (!state.playing) return;` guard there: a native play after a pause was silently dropped and the next `renderPlayer()` poll paused the audio again (~10 s auto-pause bug, fixed in `?v=26`).
 - **Master clock reporting:** master posts `/api/player/report` with its real position; `PlayerService.reportPosition` ignores drift under 750 ms and clamps to duration. Server never snaps master audio to server time — master audio is the source of truth, listeners extrapolate.
 - **Volume is local per device/player, not per song:** stored in `localStorage` key `musicweb-volume` (`userVolume` in `app.js`); never sent to server. UI label says "Volume (this device)"; crossfade control is master-only.
-- **Search previews:** `ApiController.search` calls `LibraryService.addOrMatchRemote(found, false)`; previews live in memory (`previewTracks`, max 200) and are promoted/persisted by `ensurePersisted()` when played/queued/added to a playlist. They are not in `/api/library` or `library.json`.
+- **Search previews:** `ApiController.search` calls `LibraryService.addOrMatchRemote(found, false)`; previews live in memory (`previewTracks`, max 200) and are promoted/persisted by `ensurePersisted()` when played/queued/added to a playlist. They are not in `/api/library` or `library.json`. Search calls `LavalinkSearchService` (OkHttp timeouts 5s connect / 20s read / 25s call; malformed/non-YouTube-or-SoundCloud URLs rejected).
+- **Matching:** `Track.fingerprint()` sorts tokens and strips upload noise (`Official Video`, `HD`, `feat.`) but keeps bracketed version markers (`Live`, `Remix`, `Acoustic`, `Cover`, `Remastered`, `Slowed`, `8D`, ...), so `Song (Live)` matches `Song - Live` but not the studio `Song`.
+- **Restarts:** player queue/current state is in-memory only; restarting clears it. Check `/api/state` is idle (`playing=false`, `buffering=false`, `queue=0`) before `./restart.sh`; confirm after restart that `music-web` is online and `/api/state` returns 200.
 - **Uploads:** `/api/upload` + `#upload-form` in the Library panel (master only).
 - **Admin auth:** `ADMIN_TOKEN` must be set in `web.env` (no default); admin endpoints fail closed with 401 when unset. `requireAdmin` uses constant-time compare.
-- **Cache:** playback-critical downloads run on a 2-thread pool (`music-cache-playback`); background prefetch is paced on one thread. `runDownload()` waits for background pacing outside the per-track lock so promoted downloads start immediately. `PlayerService.prepare()` polls the cache future in 500ms slices and aborts on generation change (skip/stop releases the preparer).
+- **Cache:** playback-critical downloads run on a 2-thread pool (`music-cache-playback`); background prefetch is paced on one thread. `runDownload()` waits for background pacing outside the per-track lock so promoted downloads start immediately. `PlayerService.prepare()` polls the cache future in 500ms slices and aborts on generation change (skip/stop releases the preparer). `CacheService.prefetch` marks tracks `QUEUED` *before* starting downloads (a fast failure must not be overwritten to stuck `QUEUED`); local uploads are never marked `QUEUED`. Eviction is LRU by `max(file mtime, CacheService.touch(id))`; `StreamController` calls `touch()` when serving a cached remote file.
+- **Queue metadata freshness:** `QueueEntry` snapshots the enqueue-time `Track`, but `PlayerService.state()`, prefetch and `moveQueue` re-resolve queued tracks from `LibraryService` by id. The client's `maybeStartCrossfade()` requires `next.sourceType === 'LOCAL' || next.cachedFileName`, so stale snapshots would silently disable preemptive crossfade for prefetched remote tracks.
 - **Cache-before-play:** remote tracks are cached by yt-dlp before playable/seekable; next tracks prefetched.
 - **Download progress:** `YtDlpAudioService.downloadTo(..., IntConsumer)` runs yt-dlp with `--newline` and parses `[download] N%` from stdout; `CacheService` keeps percentages in memory and exposes `GET /api/cache/progress` (public, `{trackId: pct}`). `CacheService.prefetch` marks QUEUED in one library save (`markCacheQueuedAll`); master UI polls progress every 1.5 s while something is QUEUED (`refreshDownloadProgress()` in `app.js`), updating badge `[data-progress-for]` and playlist `[data-playlist-progress]` in place. Completed/failed status appears on the next library refresh (10 s poll or triggered when a progress key disappears). Stale `QUEUED` entries without a file are reset to `NONE` on `LibraryService.load()`.
 - **Playlist import:** `LibraryService.importTracksIntoPlaylist(playlistId, found)` resolves/matches all remote tracks and adds them to the playlist with a single save.
 - **API:** public endpoints include `/api/state`, `/api/events`, `/api/library`, `/api/config`, `/api/cache/progress`, `/api/session`. Mutating endpoints need master `clientId`; `/api/admin/*` need `X-Admin-Token`.
-- **Crossfade handoff:** when the master finishes a crossfade it posts `/api/player/finished` with `positionMillis` = already-played offset; `PlayerService.finished(token, positionMillis)` starts the next track at that offset (`pendingStartPositionMillis`) so server clock and listeners stay in sync. `onEnded` posts default 0.
-- **State polling:** the 15s `/api/state` poll is ignored when `updatedAt` is older than the last SSE snapshot (prevents slow poll responses overwriting newer state).
+- **Crossfade handoff:** when the master finishes a crossfade it posts `/api/player/finished` with `positionMillis` = already-played offset; `PlayerService.finished(token, positionMillis)` rejects stale tokens and starts the next track at that offset (`pendingStartPositionMillis`) so server clock and listeners stay in sync. `onEnded` posts default 0 and uses `loadedToken` (the audio actually loaded), not the latest server token. The client ignores stale-state snapshots until the handoff lands (`handoff` guard) and recovers if the crossfade stream fails (`crossfadeBlockedId`). `beginCrossfade(token, holdMillis)` holds natural advance for up to 120s.
+- **SSE ordering:** `EventService.subscribe` queues the initial snapshot before the emitter becomes visible to publishers; `StreamController` live fallback is `Cache-Control: no-store` and `HEAD` does not spawn yt-dlp. The 15s `/api/state` poll is ignored when `updatedAt` is older than the last SSE snapshot (prevents slow poll responses overwriting newer state).
 - **Frontend cache busting:** `index.html` references `styles.css`/`app.js` with `?v=N`. **Bump `N` on any frontend deploy** or Cloudflare/browser may serve stale UI.
 - **Mobile/background:** browser may throttle/suspend background tabs; SSE reconnect/pings keep session alive. Wake Lock used when visible.
 - **Data:** runtime data lives in `data/` (library JSON, cached/uploaded music). Avoid destructive changes.

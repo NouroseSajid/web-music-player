@@ -47,6 +47,8 @@ public class CacheService {
     private final ConcurrentMap<String, Download> downloads = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Object> trackLocks = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Integer> progress = new ConcurrentHashMap<>();
+    /** Last time a cached file was actually streamed, for LRU eviction. */
+    private final ConcurrentMap<String, Long> lastAccess = new ConcurrentHashMap<>();
     private final Object paceLock = new Object();
     private long nextBackgroundStartAt;
 
@@ -108,6 +110,13 @@ public class CacheService {
     }
 
     public long maxBytes() { return maxBytes; }
+
+    /** Record that a cached file is being streamed so eviction prefers truly unused files. */
+    public void touch(String trackId) {
+        if (trackId != null) {
+            lastAccess.put(trackId, System.currentTimeMillis());
+        }
+    }
 
     /** Track id → current download percentage (0..100) for active downloads. */
     public Map<String, Integer> progressSnapshot() {
@@ -215,6 +224,7 @@ public class CacheService {
                 long size = fileBytes(track);
                 if (library.evictCache(track.id())) {
                     total -= size;
+                    lastAccess.remove(track.id());
                     LOG.info("Evicted cached audio '{}' ({} bytes) to stay under cache limit.", track.title(), size);
                 }
             }
@@ -235,11 +245,14 @@ public class CacheService {
     }
 
     private long lastAccessMillis(Track track) {
+        long modified;
         try {
-            return Files.getLastModifiedTime(library.localPath(track)).toMillis();
+            modified = Files.getLastModifiedTime(library.localPath(track)).toMillis();
         } catch (Exception ignored) {
-            return 0;
+            modified = 0;
         }
+        Long streamed = lastAccess.get(track.id());
+        return streamed == null ? modified : Math.max(modified, streamed);
     }
 
     /** Starts background downloads at least {@link #BACKGROUND_GAP_MILLIS} apart. */
@@ -269,6 +282,7 @@ public class CacheService {
             progress.remove(trackId);
             ytDlp.downloadTo(track, temp, pct -> progress.put(trackId, pct));
             library.markCacheReady(trackId, temp);
+            touch(trackId);
             LOG.info("Cached '{}' locally.", track.title());
             evictIfNeeded(Set.of(trackId));
         } catch (Exception e) {

@@ -48,6 +48,7 @@ flowchart LR
   SC --> LS
   SC --> AS
   SC --> YTDLP
+  SC --> Cache
   PS --> QS
   PS --> LS
   PS --> Cache
@@ -67,13 +68,17 @@ flowchart LR
 - **Server-authoritative playback clock**: `PlayerService` owns current track, position, buffering, playToken, seek, and natural advance. Browser sends commands and reports ended/seek/duration; server decides state. The client extrapolates position with `performance.now()` from the moment a state arrives, never the device wall clock, so clock skew cannot break sync. The clock keeps running for `IDLE_FREEZE_SECONDS` (120s) after the last tab disconnects, then freezes until someone reconnects.
 - **Master/slave control**: `ControlService` gates mutating endpoints via `ApiController.requireMaster()`. New clients are listeners. Owner key (`MASTER_KEY`) can claim instantly; request grants control immediately (UI confirms first). The master is **not auto-demoted** by default (`MASTER_AUTO_DEMOTE=false`) because mobile background throttling drops pings/SSE and would remove control mid-playback; anyone can request control and the owner key always reclaims. `EventService.drop()` only calls `disconnect` when no other emitter for that client remains, so an SSE reconnect cannot demote a live master.
 - **Cache-before-play**: `PlayerService.prepare()` calls `CacheService.ensureReady()` before making a track playable; on cache failure it falls back to live stream with `seekable=false`.
-- **Background prefetch**: after a track becomes ready (and on every enqueue), `PlayerService` prefetches next 5 queue tracks through `CacheService.prefetch()`. `CacheService` uses two single-thread executors: playback-critical downloads never wait behind the paced background queue (background starts are ~8s apart; a background download needed by playback is promoted to the urgent executor).
+- **Background prefetch**: after a track becomes ready (and on every enqueue/move), `PlayerService` prefetches next 5 queue tracks through `CacheService.prefetch()`. `CacheService` uses two single-thread executors: playback-critical downloads never wait behind the paced background queue (background starts are ~8s apart; a background download needed by playback is promoted to the urgent executor). `prefetch()` marks tracks `QUEUED` *before* starting downloads so a fast failure cannot be overwritten back to a stuck `QUEUED`.
+- **Fresh queue metadata**: queue entries store the enqueue-time `Track` snapshot, but `PlayerService.state()` (and prefetch) re-resolve queued tracks from `LibraryService` by id. Clients rely on `state.queue[i].track.cachedFileName` (e.g. to allow preemptive crossfade) and must see cache/status updates without re-enqueueing.
+- **Crossfade handoff**: master calls `POST /api/player/crossfade` (`beginCrossfade`) to hold the server's natural advance, then `POST /api/player/finished` with the already-played offset; `PlayerService.finished(token, offset)` rejects stale tokens and starts the next track at that offset. The client tracks `loadedToken`/`loadedAudioId` and ignores stale snapshots until its handoff lands.
+- **Version-aware matching**: `Track.fingerprint()` keeps version markers inside brackets (`Live`, `Remix`, `Acoustic`, `Cover`, `Remastered`, `8D`, ...) and strips upload noise (`Official Video`, `HD`, `feat.`), so auto-linking does not collapse distinct recordings.
 - **Library refresh**: cache work changes `data/library.json` without a player event, so the master tab polls `/api/library` every 10s while visible and re-renders only when the signature changes.
 - **Mobile tab shell**: phones show one of three views at a time (`Player`, `Queue`, `Library`) with a fixed bottom bar. The queue list is the only scrolling region in the Queue tab; the current song is pinned above it. A mini player appears above the tab bar while browsing Queue/Library. On desktop all views are laid out together and the queue is a sticky, internally scrolling column.
 - **Queue management**: `POST /api/queue/clear` clears waiting songs without stopping the current track (`PlayerService.clearQueue`). Rows expose Play now / Remove to the master only.
 - **Collapsible long lists**: playlist tracks live inside `<details>` (`Show N songs`) and the opened list is capped/scrollable; the downloaded-songs list has a client-side filter. This keeps long playlists from turning the library into an endless page.
 - **Media Session**: the client sets `navigator.mediaSession` metadata/playbackState and action handlers, and keeps the previous audio source loaded while the next track prepares, so the OS media notification survives track switches and background play.
-- **SSE**: `EventService` publishes `state` and personalized `control` events to each connected client. `/api/events?clientId=...` also calls `control.ping()` on reconnect. Errors are normalized to `{"error": "..."}` by `ApiExceptionHandler` (including `ResponseStatusException`).
+- **SSE**: `EventService` publishes `state` and personalized `control` events to each connected client. `/api/events?clientId=...` also calls `control.ping()` on reconnect. The initial snapshot is queued before the emitter becomes visible to publishers, so a broadcast cannot overtake it. Errors are normalized to `{"error": "..."}` by `ApiExceptionHandler` (including `ResponseStatusException`).
+- **Tests**: `src/test/java` has JUnit 5 + Mockito tests for `Track`, `QueueService`, `LibraryService`, `CacheService`, and `PlayerService` (clock injected via package-private constructor). Run with Maven `clean package`; no local Java needed (build on the server).
 
 ## Important files
 
@@ -88,7 +93,7 @@ flowchart LR
 | `src/main/java/.../service/QueueService.java` | Priority/normal two-queue; `peek(n)` used for prefetch. |
 | `src/main/java/.../service/ControlService.java` | Master/slave registry, key claim, instant request, disconnect grace, personalized snapshots. |
 | `src/main/java/.../service/EventService.java` | SSE emitters, state/control publish, heartbeat. |
-| `src/main/java/.../service/CacheService.java` | Background download queue, `ensureReady`, paced `prefetch`, retry, cache threshold after natural finish. |
+| `src/main/java/.../service/CacheService.java` | Background download queue, `ensureReady`, paced `prefetch`, retry, cache threshold after natural finish, LRU eviction (last stream access via `touch()` + file mtime). |
 | `src/main/java/.../service/LibraryService.java` | `data/library.json` persistence, tracks/playlists, upload/import/search result ingestion, cache file management. |
 | `src/main/java/.../service/AudioStreamService.java` | Byte-range/local file streaming with correct content type/length. |
 | `src/main/java/.../service/YtDlpAudioService.java` | yt-dlp download/stream integration. |
@@ -129,16 +134,21 @@ Server reads `web.env` via `ecosystem.config.cjs` and Spring properties:
 - `MASTER_KEY` - owner key for instant master claim.
 - `ADMIN_TOKEN` - admin page/API token (`X-Admin-Token`).
 - `LAVALINK_PASSWORD`, `YTDLP_PATH`, `FFMPEG_PATH`.
-- `MASTER_GRACE_SECONDS` - disconnected master grace, default 10.
+- `MASTER_GRACE_SECONDS` - disconnected master grace, default 3600.
 - `CLOCK_TICK_MS` - player clock tick, default 500ms in properties.
 - `musicweb.cache-threshold` - natural-finish caching threshold.
 
 ## Deploy
 
 ```bash
-scp -P 9988 -i C:\Users\Nourose\.ssh\id_ed25519_music_server -r music-web/src music-web/pom.xml music-web/README.md nourose@192.168.1.111:~/coding_projects/music-web/
-ssh -p 9988 -i C:\Users\Nourose\.ssh\id_ed25519_music_server nourose@192.168.1.111 \
-  'cd ~/coding_projects/music-web && JAVA_HOME=/usr/lib/jvm/java-21-openjdk ~/tools/apache-maven-3.9.9/bin/mvn -B -q clean package && export PM2_HOME=/home/nourose/.pm2-musicbot && pm2 restart music-web --update-env'
+# copy changed sources/tests to the server, then on the server:
+cd ~/coding_projects/music-web
+node --check src/main/resources/static/app.js && node --check src/main/resources/static/admin.js
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk ~/tools/apache-maven-3.9.9/bin/mvn -B clean package
+# confirm /api/state is idle (playing=false, buffering=false, queue=0), then:
+./restart.sh
+# commit and push from the server (repo uses SHA-256 object format)
+git add -A && git commit -m "..." && git push
 ```
 
 ## Known gotchas
@@ -146,7 +156,9 @@ ssh -p 9988 -i C:\Users\Nourose\.ssh\id_ed25519_music_server nourose@192.168.1.1
 - Browser master can emit `pause` during track switches and at natural end; client ignores pause/play when switching/buffering/near-end/not-current track. This was the "only advances once" bug.
 - Mobile background throttling drops SSE and pings; the master is kept (no auto-demote) and the clock keeps running for `IDLE_FREEZE_SECONDS`, so locking the screen does not stop the station.
 - Prefetch is paced: smoother, but a burst of uncached tracks is not instant. Playback-critical downloads bypass the background queue.
-- Cache eviction exists (`musicweb.cache-max-mb` / `CACHE_MAX_MB`, default 0 = off; `CacheService.evictIfNeeded`). Download progress: `CacheService` keeps in-memory percentages parsed from `yt-dlp --newline` stdout, exposed at `GET /api/cache/progress`; master UI polls it every 1.5 s while tracks are `QUEUED`, updates badges in place (`data-progress-for`), and shows per-playlist "Downloading x of y" text. Playlist Download uses `LibraryService.markCacheQueuedAll` (one save). Playlist import uses `LibraryService.importTracksIntoPlaylist` (one save for the whole import).
+- Cache eviction exists (`musicweb.cache-max-mb` / `CACHE_MAX_MB`, default 0 = off; `CacheService.evictIfNeeded`). Eviction is LRU: `StreamController` calls `CacheService.touch(trackId)` when serving a cached remote file, and `lastAccessMillis` uses `max(file mtime, last streamed)`, so recently played songs are evicted last. Download progress: `CacheService` keeps in-memory percentages parsed from `yt-dlp --newline` stdout, exposed at `GET /api/cache/progress`; master UI polls it every 1.5 s while tracks are `QUEUED`, updates badges in place (`data-progress-for`), and shows per-playlist "Downloading x of y" text. Playlist Download uses `LibraryService.markCacheQueuedAll` (one save). Playlist import uses `LibraryService.importTracksIntoPlaylist` (one save for the whole import).
+- `LavalinkSearchService` uses explicit OkHttp timeouts (5s connect / 20s read / 25s call) so a wedged Lavalink fails with "Could not reach search service." instead of hanging request threads.
+- Player queue/current state is still in-memory only: a restart clears the queue. Only restart when `/api/state` shows `playing=false`, `buffering=false`, `queue=0` (or the user accepts the reset).
 - Sync is human-close; manual per-device offset exists in localStorage. `performance.now()` removes device clock skew but not audio output latency (Bluetooth).
 - `/api/config` exposes `cacheThreshold`, `searchLimit`, `masterKeyConfigured`.
 - Custom controls are only Skip and Stop; play/pause uses the native media controls / Media Session. Stop clears the queue after a confirm dialog.

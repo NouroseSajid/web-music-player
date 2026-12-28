@@ -12,6 +12,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
@@ -21,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /**
  * Server-authoritative player. Browsers send commands; this class owns the
@@ -41,6 +43,7 @@ public class PlayerService {
         return thread;
     });
     private final AtomicLong generation = new AtomicLong();
+    private final LongSupplier clock;
 
     private volatile Track current;
     private volatile boolean playing;
@@ -51,26 +54,70 @@ public class PlayerService {
     private volatile long positionMillis;
     /** Offset at which the next prepared track should start (crossfade handoff). */
     private long pendingStartPositionMillis;
-    private volatile long lastTick = System.currentTimeMillis();
+    private volatile long lastTick;
     private int tickCount;
     private final long idleFreezeMillis;
-    private long lastConnectedAt = System.currentTimeMillis();
+    private long lastConnectedAt;
     /** Epoch millis until which the natural end-of-track advance is held for an in-progress crossfade. */
     private volatile long crossfadeHoldUntil;
 
     public PlayerService(LibraryService library, EventService events, CacheService cache,
                          @Value("${musicweb.clock.idle-freeze-seconds:120}") long idleFreezeSeconds) {
+        this(library, events, cache, idleFreezeSeconds, System::currentTimeMillis);
+    }
+
+    PlayerService(LibraryService library, EventService events, CacheService cache,
+                  long idleFreezeSeconds, LongSupplier clock) {
         this.library = library;
         this.events = events;
         this.cache = cache;
         this.idleFreezeMillis = Math.max(0, idleFreezeSeconds * 1000);
+        this.clock = clock;
+        this.lastTick = clock.getAsLong();
+        this.lastConnectedAt = lastTick;
+    }
+
+    private long now() {
+        return clock.getAsLong();
+    }
+
+    /**
+     * Look up the current library version of a track. Queue entries hold the
+     * snapshot from enqueue time, which goes stale as soon as prefetch caches
+     * the file or the play count/duration changes; clients use the state
+     * snapshot (e.g. {@code cachedFileName}) to decide on preemptive crossfade.
+     */
+    private Track fresh(Track track) {
+        if (track == null) {
+            return null;
+        }
+        try {
+            Track currentVersion = library.requireTrack(track.id());
+            return currentVersion == null ? track : currentVersion;
+        } catch (RuntimeException e) {
+            return track;
+        }
+    }
+
+    private List<Track> freshQueue(int limit) {
+        List<Track> result = new ArrayList<>();
+        for (Track track : queue.peek(limit)) {
+            result.add(fresh(track));
+        }
+        return result;
     }
 
     public synchronized PlayerState state() {
         long duration = current != null && current.durationMillis() != null
                 ? current.durationMillis() : 0L;
-        return new PlayerState(current, playing, playToken, queue.snapshot(),
-                positionMillis, duration, System.currentTimeMillis(), buffering, seekable);
+        List<QueueEntry> queueView = new ArrayList<>();
+        for (QueueEntry entry : queue.snapshot()) {
+            Track currentVersion = fresh(entry.track());
+            queueView.add(currentVersion == entry.track()
+                    ? entry : new QueueEntry(entry.entryId(), currentVersion));
+        }
+        return new PlayerState(current, playing, playToken, List.copyOf(queueView),
+                positionMillis, duration, now(), buffering, seekable);
     }
 
     public synchronized void enqueue(Track track, InsertMode mode) {
@@ -80,7 +127,7 @@ public class PlayerService {
             return;
         }
         publish();
-        cache.prefetch(queue.peek(5));
+        cache.prefetch(freshQueue(5));
     }
 
     public synchronized void enqueueAll(Collection<Track> tracks, InsertMode mode) {
@@ -90,7 +137,7 @@ public class PlayerService {
             return;
         }
         publish();
-        cache.prefetch(queue.peek(5));
+        cache.prefetch(freshQueue(5));
     }
 
     public synchronized void playNow(Track track) {
@@ -110,7 +157,7 @@ public class PlayerService {
         }
         pendingPause = false;
         playing = true;
-        lastTick = System.currentTimeMillis();
+        lastTick = now();
         LOG.info("Play track id={} title='{}' by={} buffering={}", current.id(), current.title(),
                 clientId == null ? "server" : clientId, buffering);
         publish();
@@ -168,7 +215,7 @@ public class PlayerService {
             max = duration;
         }
         this.positionMillis = Math.max(0L, Math.min(safePosition, max));
-        lastTick = System.currentTimeMillis();
+        lastTick = now();
         crossfadeHoldUntil = 0L;
         publish();
     }
@@ -212,7 +259,7 @@ public class PlayerService {
             return;
         }
         long safeHold = Math.max(0L, Math.min(holdMillis, 120_000L));
-        crossfadeHoldUntil = System.currentTimeMillis() + safeHold;
+        crossfadeHoldUntil = now() + safeHold;
         LOG.info("Crossfade hold {}ms track id={} title='{}'", safeHold, current.id(), current.title());
     }
 
@@ -251,7 +298,7 @@ public class PlayerService {
             return;
         }
         positionMillis = clamped;
-        lastTick = System.currentTimeMillis();
+        lastTick = now();
         LOG.info("Master position report track id={} title='{}' driftMs={}", current.id(), current.title(), drift);
     }
 
@@ -266,7 +313,7 @@ public class PlayerService {
         seekable = false;
         playToken = null;
         positionMillis = 0;
-        lastTick = System.currentTimeMillis();
+        lastTick = now();
         queue.clear();
         publish();
     }
@@ -284,7 +331,7 @@ public class PlayerService {
 
     public synchronized void moveQueue(int from, int to) {
         if (queue.move(from, to)) {
-            cache.prefetch(queue.peek(5));
+            cache.prefetch(freshQueue(5));
             publish();
         }
     }
@@ -301,32 +348,32 @@ public class PlayerService {
     /** Advances the queue from the server clock, not from a browser tab. */
     @Scheduled(fixedDelayString = "${musicweb.clock.tick-ms:500}")
     public void tick() {
-        long now = System.currentTimeMillis();
+        long nowMillis = now();
         PlayerState snapshot = null;
         synchronized (this) {
             int connected = events.connectedCount();
             if (connected > 0) {
-                lastConnectedAt = now;
+                lastConnectedAt = nowMillis;
             }
             // Mobile browsers drop SSE for a while when the screen locks. Keep
             // the station running through that gap; only freeze after a real
             // idle period so returning listeners do not jump into a song that
             // has been silently advancing for hours.
-            boolean idle = connected == 0 && now - lastConnectedAt >= idleFreezeMillis;
+            boolean idle = connected == 0 && nowMillis - lastConnectedAt >= idleFreezeMillis;
             // Paused / still preparing / nobody listening: freeze the clock.
             if (!playing || buffering || current == null || idle) {
-                lastTick = now;
+                lastTick = nowMillis;
                 return;
             }
             Long duration = current.durationMillis();
             if (duration == null || duration <= 0) {
-                lastTick = now; // waiting for loadedmetadata from the master
+                lastTick = nowMillis; // waiting for loadedmetadata from the master
                 return;
             }
-            positionMillis += Math.max(0, now - lastTick);
-            lastTick = now;
+            positionMillis += Math.max(0, nowMillis - lastTick);
+            lastTick = nowMillis;
             if (positionMillis >= duration) {
-                if (crossfadeHoldUntil > now) {
+                if (crossfadeHoldUntil > nowMillis) {
                     // A crossfade is in flight; let the master's finished(offset)
                     // handoff advance the queue so the outgoing track is not cut.
                     positionMillis = duration;
@@ -360,7 +407,7 @@ public class PlayerService {
         playToken = null;
         positionMillis = 0;
         pendingStartPositionMillis = next == null ? 0L : Math.max(0L, startPositionMillis);
-        lastTick = System.currentTimeMillis();
+        lastTick = now();
         if (next == null) {
             LOG.info("Playback idle: queue empty.");
         } else {
@@ -375,7 +422,7 @@ public class PlayerService {
     private void prepare(long gen, Track track) {
         boolean timedOut = false;
         CompletableFuture<Void> readyFuture = cache.ensureReady(track);
-        long deadline = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(5);
+        long deadline = now() + TimeUnit.MINUTES.toMillis(5);
         try {
             // Poll in short slices so a skip/stop can release the single preparation
             // thread immediately instead of waiting behind a stale download.
@@ -383,7 +430,7 @@ public class PlayerService {
                 if (gen != generation.get()) {
                     return;
                 }
-                long remaining = deadline - System.currentTimeMillis();
+                long remaining = deadline - now();
                 if (remaining <= 0) {
                     timedOut = true;
                     LOG.warn("Timed out preparing '{}' after 5 minutes; falling back to live stream.", track.title());
@@ -427,8 +474,8 @@ public class PlayerService {
             }
             positionMillis = Math.max(0L, startAt);
             pendingStartPositionMillis = 0L;
-            lastTick = System.currentTimeMillis();
-            upcoming = queue.peek(5);
+            lastTick = now();
+            upcoming = freshQueue(5);
             if (timedOut && !seekable) {
                 LOG.info("Playing '{}' via live fallback after prepare timeout; seeking disabled.", ready.title());
             }

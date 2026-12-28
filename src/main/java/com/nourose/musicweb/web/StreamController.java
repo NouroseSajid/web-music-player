@@ -2,6 +2,7 @@ package com.nourose.musicweb.web;
 
 import com.nourose.musicweb.model.Track;
 import com.nourose.musicweb.service.AudioStreamService;
+import com.nourose.musicweb.service.CacheService;
 import com.nourose.musicweb.service.LibraryService;
 import com.nourose.musicweb.service.YtDlpAudioService;
 import jakarta.servlet.http.HttpServletRequest;
@@ -24,11 +25,14 @@ public class StreamController {
     private final LibraryService library;
     private final AudioStreamService audio;
     private final YtDlpAudioService ytDlp;
+    private final CacheService cache;
 
-    public StreamController(LibraryService library, AudioStreamService audio, YtDlpAudioService ytDlp) {
+    public StreamController(LibraryService library, AudioStreamService audio, YtDlpAudioService ytDlp,
+                            CacheService cache) {
         this.library = library;
         this.audio = audio;
         this.ytDlp = ytDlp;
+        this.cache = cache;
     }
 
     @RequestMapping(value = "/api/stream/{trackId}", method = {org.springframework.web.bind.annotation.RequestMethod.GET,
@@ -41,6 +45,9 @@ public class StreamController {
         if (track.hasCachedFile() || track.isLocal()) {
             try {
                 Path file = library.localPath(track);
+                if (!track.isLocal()) {
+                    cache.touch(trackId);
+                }
                 audio.stream(playbackContentType(track), file, request, response);
                 return;
             } catch (IllegalStateException missing) {
