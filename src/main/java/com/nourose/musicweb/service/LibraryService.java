@@ -31,6 +31,8 @@ public class LibraryService {
     private final Path musicDir;
     private final Path libraryFile;
     private final ObjectMapper mapper;
+    /** Optional: probes missing durations for local/cached files (null in old tests). */
+    private final MediaProbeService probe;
 
     private static final int MAX_PREVIEW_TRACKS = 200;
 
@@ -43,17 +45,89 @@ public class LibraryService {
     private volatile boolean dirty;
     private volatile long lastSaveAt;
 
-    public LibraryService(@Value("${musicweb.data-dir:./data}") String dataDir, ObjectMapper mapper) {
+    public LibraryService(String dataDir, ObjectMapper mapper) {
+        this(dataDir, mapper, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public LibraryService(@Value("${musicweb.data-dir:./data}") String dataDir, ObjectMapper mapper,
+                          MediaProbeService probe) {
         this.dataDir = Path.of(dataDir).toAbsolutePath().normalize();
         this.musicDir = this.dataDir.resolve("music").normalize();
         this.libraryFile = this.dataDir.resolve("library.json").normalize();
         this.mapper = mapper;
+        this.probe = probe;
     }
 
     @PostConstruct
     public void init() throws IOException {
         Files.createDirectories(musicDir);
         load();
+        if (probe != null) {
+            Thread backfill = new Thread(this::backfillMissingDurations, "music-duration-backfill");
+            backfill.setDaemon(true);
+            backfill.start();
+        }
+    }
+
+    private Long probeDuration(Path file) {
+        return probe == null ? null : probe.probeDurationMillis(file);
+    }
+
+    /**
+     * Fills in durations for files that predate probing. Runs in the
+     * background so startup stays fast and one unreadable file cannot block
+     * the rest of the library.
+     */
+    private void backfillMissingDurations() {
+        List<String> ids;
+        synchronized (this) {
+            ids = new ArrayList<>();
+            for (Track track : tracks.values()) {
+                if (track.playbackFileName() != null
+                        && (track.durationMillis() == null || track.durationMillis() <= 0)) {
+                    ids.add(track.id());
+                }
+            }
+        }
+        boolean changed = false;
+        for (String id : ids) {
+            try {
+                Path path;
+                synchronized (this) {
+                    Track current = tracks.get(id);
+                    if (current == null || current.playbackFileName() == null
+                            || (current.durationMillis() != null && current.durationMillis() > 0)) {
+                        continue;
+                    }
+                    path = localPath(current);
+                }
+                Long millis = probe.probeDurationMillis(path);
+                if (millis == null) {
+                    continue;
+                }
+                synchronized (this) {
+                    Track latest = tracks.get(id);
+                    if (latest == null
+                            || (latest.durationMillis() != null && latest.durationMillis() > 0)) {
+                        continue;
+                    }
+                    tracks.put(id, latest.withDuration(millis));
+                    changed = true;
+                }
+            } catch (Exception ignored) {
+                // Best effort: a later play/probe can retry.
+            }
+        }
+        if (changed) {
+            synchronized (this) {
+                try {
+                    save();
+                } catch (IOException e) {
+                    dirty = true;
+                }
+            }
+        }
     }
 
     private record LibraryFile(List<Track> tracks, List<Playlist> playlists) {
@@ -204,6 +278,10 @@ public class LibraryService {
                 : original;
 
         Track track = Track.local(id, title, storedName, contentType);
+        Long duration = probeDuration(target);
+        if (duration != null) {
+            track = track.withDuration(duration);
+        }
         tracks.put(id, track);
         indexTrack(track);
         save();
@@ -531,6 +609,10 @@ public class LibraryService {
         Path target = safeMusicPath(fileName);
         Files.move(tempFile, target, StandardCopyOption.REPLACE_EXISTING);
         Track updated = old.withCachedFile(fileName);
+        Long duration = probeDuration(target);
+        if (duration != null) {
+            updated = updated.withDuration(duration);
+        }
         reindex(old, updated);
         tracks.put(id, updated);
         save();

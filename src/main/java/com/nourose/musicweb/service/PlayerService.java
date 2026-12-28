@@ -3,6 +3,7 @@ package com.nourose.musicweb.service;
 import com.nourose.musicweb.model.InsertMode;
 import com.nourose.musicweb.model.PlayerState;
 import com.nourose.musicweb.model.QueueEntry;
+import com.nourose.musicweb.model.RadioPlan;
 import com.nourose.musicweb.model.Track;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -33,6 +34,8 @@ import java.util.function.LongSupplier;
 public class PlayerService {
 
     private static final Logger LOG = LoggerFactory.getLogger(PlayerService.class);
+    /** Upper bound on songs mixed into one /api/radio connection. */
+    private static final int RADIO_LOOKAHEAD_LIMIT = 50;
 
     private final LibraryService library;
     private final EventService events;
@@ -58,25 +61,40 @@ public class PlayerService {
     private volatile long lastTick;
     private int tickCount;
     private final long idleFreezeMillis;
+    /** Server-side crossfade used by the continuous radio stream; 0 = hard cuts. */
+    private final long radioCrossfadeMillis;
+    /** Bumped when a manual action moves the live timeline; natural advances keep it. */
+    private long radioEpoch;
     private long lastConnectedAt;
     /** Epoch millis until which the natural end-of-track advance is held for an in-progress crossfade. */
     private volatile long crossfadeHoldUntil;
 
     @Autowired
     public PlayerService(LibraryService library, EventService events, CacheService cache,
-                         @Value("${musicweb.clock.idle-freeze-seconds:120}") long idleFreezeSeconds) {
-        this(library, events, cache, idleFreezeSeconds, System::currentTimeMillis);
+                         @Value("${musicweb.clock.idle-freeze-seconds:120}") long idleFreezeSeconds,
+                         @Value("${musicweb.radio.crossfade-seconds:6}") long radioCrossfadeSeconds) {
+        this(library, events, cache, idleFreezeSeconds, radioCrossfadeSeconds, System::currentTimeMillis);
     }
 
     PlayerService(LibraryService library, EventService events, CacheService cache,
                   long idleFreezeSeconds, LongSupplier clock) {
+        this(library, events, cache, idleFreezeSeconds, 6, clock);
+    }
+
+    PlayerService(LibraryService library, EventService events, CacheService cache,
+                  long idleFreezeSeconds, long radioCrossfadeSeconds, LongSupplier clock) {
         this.library = library;
         this.events = events;
         this.cache = cache;
         this.idleFreezeMillis = Math.max(0, idleFreezeSeconds * 1000);
+        this.radioCrossfadeMillis = Math.max(0, Math.min(radioCrossfadeSeconds, 30)) * 1000;
         this.clock = clock;
         this.lastTick = clock.getAsLong();
         this.lastConnectedAt = lastTick;
+    }
+
+    public long radioCrossfadeMillis() {
+        return radioCrossfadeMillis;
     }
 
     private long now() {
@@ -119,11 +137,113 @@ public class PlayerService {
                     ? entry : new QueueEntry(entry.entryId(), currentVersion));
         }
         return new PlayerState(current, playing, playToken, List.copyOf(queueView),
-                positionMillis, duration, now(), buffering, seekable);
+                positionMillis, duration, now(), buffering, seekable,
+                isRadioReady(current), radioEpoch);
+    }
+
+    /** A track can be mixed into the continuous radio stream once its file and duration are known. */
+    static boolean isRadioReady(Track track) {
+        if (track == null || !(track.isLocal() || track.hasCachedFile())) {
+            return false;
+        }
+        Long duration = track.durationMillis();
+        return duration != null && duration > 0;
+    }
+
+    /**
+     * Length of the crossfade between two ready tracks, clamped so short clips
+     * (or tests) still leave most of each track audible. 0 disables the fade.
+     */
+    static long effectiveFadeMillis(long configuredMillis, long previousMillis, long nextMillis) {
+        if (configuredMillis <= 0 || previousMillis <= 0 || nextMillis <= 0) {
+            return 0;
+        }
+        return Math.min(configuredMillis, Math.min(previousMillis, nextMillis) / 3);
+    }
+
+    private long radioHandoffOffset() {
+        if (radioCrossfadeMillis <= 0 || !playing || current == null || !isRadioReady(current)) {
+            return 0;
+        }
+        List<Track> peek = queue.peek(1);
+        if (peek.isEmpty()) {
+            return 0;
+        }
+        Track next = fresh(peek.get(0));
+        if (!isRadioReady(next)) {
+            return 0;
+        }
+        return effectiveFadeMillis(radioCrossfadeMillis, current.durationMillis(), next.durationMillis());
+    }
+
+    /** Adds elapsed time since the last tick so radio joins are not up to 500 ms behind. */
+    private long livePositionMillis(long durationMillis) {
+        long position = positionMillis;
+        if (playing && lastTick > 0) {
+            position += Math.max(0L, now() - lastTick);
+        }
+        return Math.max(0L, Math.min(position, durationMillis));
+    }
+
+    /**
+     * Snapshot for a new /api/radio connection: the live position in the
+     * current track plus every consecutive ready queued track, with the same
+     * crossfade lengths the clock assumes when it advances naturally.
+     */
+    public synchronized RadioPlan radioPlan() {
+        if (!playing || buffering || current == null || !isRadioReady(current)) {
+            return null;
+        }
+        long currentDuration = current.durationMillis();
+        long live = livePositionMillis(currentDuration);
+        long remaining = Math.max(0L, currentDuration - live);
+
+        List<Track> chain = new ArrayList<>();
+        chain.add(current);
+        for (Track queued : queue.peek(RADIO_LOOKAHEAD_LIMIT)) {
+            Track next = fresh(queued);
+            if (!isRadioReady(next)) {
+                break; // keep queue order: never skip an unready track
+            }
+            chain.add(next);
+        }
+        List<Long> fades = new ArrayList<>();
+        for (int i = 0; i + 1 < chain.size(); i++) {
+            fades.add(effectiveFadeMillis(radioCrossfadeMillis,
+                    chain.get(i).durationMillis(), chain.get(i + 1).durationMillis()));
+        }
+
+        int startIndex = 0;
+        long startOffset = live;
+        if (chain.size() > 1) {
+            long firstFade = fades.get(0);
+            if (remaining <= firstFade) {
+                // The crossfade into the next song is already underway; join it
+                // at the offset that matches the server clock a moment later.
+                startIndex = 1;
+                startOffset = Math.max(0L, firstFade - remaining);
+                fades.remove(0);
+            }
+        }
+        if (startIndex == 0) {
+            // Avoid -ss exactly at EOF: leave a tiny tail so ffmpeg produces audio.
+            startOffset = Math.min(startOffset, Math.max(0L, currentDuration - 50L));
+        }
+        List<RadioPlan.Segment> segments = new ArrayList<>();
+        for (int i = startIndex; i < chain.size(); i++) {
+            long fadeOut = (i - startIndex) < fades.size() ? fades.get(i - startIndex) : 0L;
+            segments.add(new RadioPlan.Segment(chain.get(i), i == startIndex ? startOffset : 0L, fadeOut));
+        }
+        return new RadioPlan(List.copyOf(segments));
+    }
+
+    private void bumpRadioEpoch() {
+        radioEpoch += 1;
     }
 
     public synchronized void enqueue(Track track, InsertMode mode) {
         queue.enqueue(track, mode);
+        bumpRadioEpoch(); // the radio stream's upcoming queue changed
         if (current == null && !buffering) {
             start(queue.next());
             return;
@@ -134,6 +254,7 @@ public class PlayerService {
 
     public synchronized void enqueueAll(Collection<Track> tracks, InsertMode mode) {
         queue.enqueueAll(tracks, mode);
+        bumpRadioEpoch();
         if (current == null && !buffering) {
             start(queue.next());
             return;
@@ -144,6 +265,7 @@ public class PlayerService {
 
     public synchronized void playNow(Track track) {
         queue.enqueue(track, InsertMode.NEXT);
+        bumpRadioEpoch();
         start(queue.next());
     }
 
@@ -153,6 +275,7 @@ public class PlayerService {
 
     /** {@code clientId} is the device that issued the command, or null for server-initiated. */
     public synchronized void play(String clientId) {
+        bumpRadioEpoch(); // resume from the current live position, not buffered audio
         if (current == null) {
             start(queue.next());
             return;
@@ -180,6 +303,7 @@ public class PlayerService {
             pendingPause = true;
         }
         playing = false;
+        bumpRadioEpoch();
         publish();
     }
 
@@ -195,6 +319,7 @@ public class PlayerService {
         if (current != null) {
             LOG.info("Skip requested for track id={} title='{}'", current.id(), current.title());
         }
+        bumpRadioEpoch();
         start(queue.next());
     }
 
@@ -219,6 +344,7 @@ public class PlayerService {
         this.positionMillis = Math.max(0L, Math.min(safePosition, max));
         lastTick = now();
         crossfadeHoldUntil = 0L;
+        bumpRadioEpoch();
         publish();
     }
 
@@ -317,23 +443,27 @@ public class PlayerService {
         positionMillis = 0;
         lastTick = now();
         queue.clear();
+        bumpRadioEpoch();
         publish();
     }
 
     public synchronized void remove(String entryId) {
         queue.remove(entryId);
+        bumpRadioEpoch();
         publish();
     }
 
     /** Clears songs waiting in the queue without stopping the current track. */
     public synchronized void clearQueue() {
         queue.clear();
+        bumpRadioEpoch();
         publish();
     }
 
     public synchronized void moveQueue(int from, int to) {
         if (queue.move(from, to)) {
             cache.prefetch(freshQueue(5));
+            bumpRadioEpoch();
             publish();
         }
     }
@@ -382,7 +512,9 @@ public class PlayerService {
                     positionMillis = duration;
                     return;
                 }
-                advanceNatural(); // publishes internally
+                // Radio already faded into the next track; start its clock at the
+                // offset listeners have heard so new joins line up with them.
+                advanceNatural(radioHandoffOffset()); // publishes internally
                 return;
             }
             if (++tickCount % 2 == 0) {

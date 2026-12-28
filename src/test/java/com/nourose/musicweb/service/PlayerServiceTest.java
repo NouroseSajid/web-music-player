@@ -2,6 +2,7 @@ package com.nourose.musicweb.service;
 
 import com.nourose.musicweb.model.InsertMode;
 import com.nourose.musicweb.model.PlayerState;
+import com.nourose.musicweb.model.RadioPlan;
 import com.nourose.musicweb.model.Track;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -206,7 +207,7 @@ class PlayerServiceTest {
     void springKnowsWhichConstructorToUseWhenClockOverloadExists() throws Exception {
         if (PlayerService.class.getDeclaredConstructors().length > 1) {
             var publicCtor = PlayerService.class.getConstructor(
-                    LibraryService.class, EventService.class, CacheService.class, long.class);
+                    LibraryService.class, EventService.class, CacheService.class, long.class, long.class);
             assertNotNull(publicCtor.getAnnotation(Autowired.class),
                     "Spring needs @Autowired when PlayerService has a second (test) constructor");
         }
@@ -226,6 +227,104 @@ class PlayerServiceTest {
 
         assertEquals("a", player.state().current().id());
         assertEquals(0, player.state().positionMillis());
+    }
+
+    @Test
+    void radioPlanCrossfadesAndJoinsMidFadeAtNextTrackOffset() throws Exception {
+        Track a = local("a", 60_000);
+        Track b = local("b", 60_000);
+        tracks.put("a", a);
+        tracks.put("b", b);
+
+        player.enqueue(a, InsertMode.NORMAL);
+        awaitReady("a");
+        player.enqueue(b, InsertMode.NORMAL);
+        PlayerState ready = player.state();
+        assertTrue(ready.radioReady());
+        long epoch = ready.radioEpoch();
+
+        RadioPlan plan = player.radioPlan();
+        assertEquals(2, plan.segments().size());
+        assertEquals("a", plan.segments().get(0).track().id());
+        assertEquals(0, plan.segments().get(0).startOffsetMillis());
+        assertEquals(6_000, plan.segments().get(0).fadeOutMillis());
+        assertEquals("b", plan.segments().get(1).track().id());
+        assertEquals(0, plan.segments().get(1).startOffsetMillis());
+        assertEquals(0, plan.segments().get(1).fadeOutMillis());
+
+        // 56.5 s into a 60 s song: 3.5 s of a 6 s crossfade remain, so B is 2.5 s in.
+        clock.addAndGet(56_500);
+        player.tick();
+        assertEquals("a", player.state().current().id());
+        RadioPlan midFade = player.radioPlan();
+        assertEquals(1, midFade.segments().size(), "joining mid-fade starts on the incoming song");
+        assertEquals("b", midFade.segments().get(0).track().id());
+        assertEquals(2_500, midFade.segments().get(0).startOffsetMillis());
+
+        // Natural end: server starts B at the already-heard crossfade offset,
+        // and the radio epoch stays put so listeners keep their stream.
+        clock.addAndGet(3_500);
+        player.tick();
+        assertEquals("b", player.state().current().id());
+        PlayerState next = awaitReady("b");
+        assertEquals(6_000, next.positionMillis());
+        assertEquals(epoch, next.radioEpoch());
+        assertEquals("b", player.radioPlan().segments().get(0).track().id());
+        assertEquals(6_000, player.radioPlan().segments().get(0).startOffsetMillis());
+    }
+
+    @Test
+    void radioEpochBumpsOnManualChangesButNotNaturalAdvance() throws Exception {
+        Track a = local("a", 1_000);
+        Track b = local("b", 2_000);
+        Track c = local("c", 3_000);
+        tracks.put("a", a);
+        tracks.put("b", b);
+        tracks.put("c", c);
+
+        player.enqueue(a, InsertMode.NORMAL);
+        awaitReady("a");
+        player.enqueue(b, InsertMode.NORMAL);
+        long epoch = player.state().radioEpoch();
+
+        clock.addAndGet(1_000);
+        player.tick();
+        PlayerState advanced = awaitReady("b");
+        assertEquals(epoch, advanced.radioEpoch(), "natural advance must not interrupt radio");
+
+        player.seek(advanced.playToken(), 500);
+        long afterSeek = player.state().radioEpoch();
+        assertTrue(afterSeek > epoch);
+
+        player.pause();
+        long afterPause = player.state().radioEpoch();
+        assertTrue(afterPause > afterSeek);
+
+        player.play();
+        long afterPlay = player.state().radioEpoch();
+        assertTrue(afterPlay > afterPause);
+
+        player.enqueue(c, InsertMode.NORMAL);
+        long afterEnqueue = player.state().radioEpoch();
+        assertTrue(afterEnqueue > afterPlay);
+
+        player.skip();
+        long afterSkip = player.state().radioEpoch();
+        assertTrue(afterSkip > afterEnqueue);
+
+        player.stop();
+        assertTrue(player.state().radioEpoch() > afterSkip);
+    }
+
+    @Test
+    void radioIsNotReadyForUncachedRemoteTrack() throws Exception {
+        Track remote = remote("r1");
+        tracks.put("r1", remote);
+
+        player.enqueue(remote, InsertMode.NORMAL);
+        PlayerState ready = awaitReady("r1");
+        assertFalse(ready.radioReady());
+        assertNull(player.radioPlan());
     }
 
     @Test

@@ -45,7 +45,8 @@ if (!deviceName) { deviceName = defaultDeviceName(); store(DEVICE_KEY, deviceNam
 let library = { tracks: [], playlists: [] };
 let downloadProgress = {};
 let state = { current: null, playing: false, playToken: null, queue: [],
-  positionMillis: 0, durationMillis: 0, updatedAt: Date.now(), buffering: false, seekable: false };
+  positionMillis: 0, durationMillis: 0, updatedAt: Date.now(), buffering: false, seekable: false,
+  radioReady: false, radioEpoch: 0 };
 let control = { role: 'SLAVE', serverNow: Date.now(), keyConfigured: false };
 let loadedAudioId = null;
 /** Play token of the track actually loaded in activeAudio (null while handing off). */
@@ -67,6 +68,14 @@ let lastPauseAt = 0;
 let hiddenResumeTimer = null;
 let lastHiddenResumeAt = 0;
 let hiddenResumeAttempts = 0;
+/** True while activeAudio plays the continuous /api/radio stream. */
+let radioActive = false;
+let radioEpochLoaded = null;
+let radioNonce = 0;
+let radioReconnectTimer = null;
+let radioFailedEpoch = null;
+let radioRetryNotBefore = 0;
+let tearingDownRadio = false;
 // Position is extrapolated from a monotonic clock, not wall-clock time, so a
 // device with a wrong system clock still syncs to the server correctly.
 let stateReceivedAt = performance.now();
@@ -128,9 +137,9 @@ function updateMiniPlayer() {
     if (track.artworkUrl) { art.src = track.artworkUrl; art.hidden = false; }
     else { art.removeAttribute('src'); art.hidden = true; }
   }
-  const duration = Number.isFinite(audioForCurrent().duration) && audioForCurrent().duration > 0
+  const duration = !radioActive && Number.isFinite(audioForCurrent().duration) && audioForCurrent().duration > 0
     ? audioForCurrent().duration * 1000 : (state.durationMillis || 0);
-  const position = loadedAudioId && Number.isFinite(audioForCurrent().currentTime)
+  const position = !radioActive && loadedAudioId && Number.isFinite(audioForCurrent().currentTime)
     ? audioForCurrent().currentTime * 1000 : serverPosition();
   const pct = duration > 0 ? Math.min(100, Math.max(0, (position / duration) * 100)) : 0;
   const bar = qs('mini-progress-bar');
@@ -609,7 +618,10 @@ function setState(next) {
 
 function serverPosition() {
   const elapsed = Math.max(0, performance.now() - stateReceivedAt);
-  return (state.positionMillis || 0) + elapsed + (isMaster() ? 0 : syncOffsetMs);
+  // Radio joins the live stream directly; the per-device offset only applies
+  // to per-track playback, where the client controls the audio clock.
+  const offset = isMaster() || radioActive ? 0 : syncOffsetMs;
+  return (state.positionMillis || 0) + elapsed + offset;
 }
 
 function formatTime(millis) {
@@ -637,7 +649,107 @@ function audioForCurrent() {
   return activeAudio;
 }
 
+// ---- Continuous radio stream ---------------------------------------------
+
+function canUseRadio() {
+  if (!state || !state.playing || state.buffering || !state.current || !state.radioReady) return false;
+  if (radioFailedEpoch !== null && radioFailedEpoch === state.radioEpoch
+      && Date.now() < radioRetryNotBefore) return false;
+  return true;
+}
+
+/** Whether the active audio element is playing the song the server reports. */
+function audioMatchesTrack() {
+  if (radioActive) return !!state.current;
+  return !!loadedAudioId && loadedAudioId === state.current?.id;
+}
+
+function cancelRadioReconnect() {
+  if (radioReconnectTimer) { clearTimeout(radioReconnectTimer); radioReconnectTimer = null; }
+}
+
+function stopRadio() {
+  cancelRadioReconnect();
+  radioActive = false;
+  radioEpochLoaded = null;
+  loadedAudioId = null;
+  loadedToken = null;
+  tearingDownRadio = true;
+  suppressAudioEvents = true;
+  try {
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  } finally {
+    tearingDownRadio = false;
+  }
+  setTimeout(() => { suppressAudioEvents = false; }, 300);
+  audio.volume = userVolume;
+}
+
+function startRadio() {
+  if (!state || !state.current) return;
+  cancelRadioReconnect();
+  if (fadeRaf || fadeTrackId || finishCrossfade) cancelCrossfade();
+  suppressAudioEvents = true;
+  switchingTrack = true;
+  if (activeAudio !== audio) {
+    // Radio always plays on the main element so native controls stay attached.
+    suppressAudioEvents = true;
+    activeAudio.pause();
+    audioNext.pause();
+    audioNext.removeAttribute('src');
+    audioNext.load();
+    audioNext.volume = 0;
+    activeAudio = audio;
+    fadeAudio = audioNext;
+  }
+  audio.volume = userVolume;
+  radioNonce += 1;
+  audio.pause();
+  audio.src = `/api/radio?epoch=${encodeURIComponent(state.radioEpoch ?? 0)}&n=${radioNonce}`;
+  audio.load();
+  radioActive = true;
+  radioEpochLoaded = state.radioEpoch ?? 0;
+  radioFailedEpoch = null;
+  radioRetryNotBefore = 0;
+  loadedAudioId = null;
+  loadedToken = null;
+  handoff = null;
+  needPositionFix = false;
+  setTimeout(() => { suppressAudioEvents = false; switchingTrack = false; }, 1000);
+  console.log('[music] radio stream starting epoch=%s track=%s',
+    state.radioEpoch, state.current?.id);
+  tryPlay(true);
+  updateMediaSession();
+}
+
+function scheduleRadioReconnect(delay = 400) {
+  if (radioReconnectTimer || !radioActive) return;
+  radioReconnectTimer = setTimeout(async () => {
+    radioReconnectTimer = null;
+    if (!radioActive) return;
+    // The stream's planned queue ran out (or the song ended mid-handoff).
+    // Re-read the authoritative state so we rejoin at the right live spot.
+    try {
+      const next = await api('/api/state', {}, 'GET');
+      if ((next.updatedAt || 0) >= (state.updatedAt || 0)) setState(next);
+    } catch (_) { /* use the latest pushed state */ }
+    if (!radioActive) return;
+    if (state.playing && state.buffering) {
+      scheduleRadioReconnect(800); // next track is still preparing
+      return;
+    }
+    if (state.playing && canUseRadio() && state.current) {
+      startRadio();
+      return;
+    }
+    renderPlayer();
+  }, delay);
+}
+
 function correctPosition(force) {
+  if (radioActive) return; // live stream cannot be seeked; state drives the UI
   if (isMaster() || !state.seekable || !state.current || !loadedAudioId) return;
   const el = audioForCurrent();
   const target = serverPosition() / 1000;
@@ -662,7 +774,7 @@ function cancelCrossfade() {
 }
 
 function startCrossfade(nextTrack) {
-  if (!crossfadeSeconds || !nextTrack || !state.playToken || fadeTrackId) return;
+  if (radioActive || !crossfadeSeconds || !nextTrack || !state.playToken || fadeTrackId) return;
   // Next track must be cached/local to have a stable stream URL.
   const nextId = nextTrack.id;
   fadeTrackId = nextId;
@@ -782,9 +894,11 @@ function updateMediaSession() {
 }
 
 function seekBy(seconds) {
-  if (!isMaster() || !state.seekable || !loadedAudioId || !state.playToken) return;
+  if (!isMaster() || !state.seekable || !state.current || !state.playToken) return;
+  if (!radioActive && !loadedAudioId) return;
   cancelCrossfade();
-  const target = Math.max(0, audioForCurrent().currentTime + seconds);
+  const base = radioActive ? serverPosition() / 1000 : audioForCurrent().currentTime;
+  const target = Math.max(0, base + seconds);
   api('/api/player/seek', { clientId, token: state.playToken, positionMillis: Math.round(target * 1000) })
     .catch(() => {});
 }
@@ -871,72 +985,124 @@ function renderPlayer() {
   if (playbackId && playbackId === loadedAudioId) {
     loadedToken = state.playToken;
   }
-  if (!track) {
-    handoff = null;
-    cancelCrossfade();
-    if (activeAudio.hasAttribute('src')) {
-      suppressAudioEvents = true;
-      activeAudio.pause();
-      activeAudio.removeAttribute('src');
-      activeAudio.load();
-      setTimeout(() => { suppressAudioEvents = false; }, 300);
-    }
-    loadedAudioId = null;
-    loadedToken = null;
-  } else if (!handoff && playbackId !== loadedAudioId) {
-    const curSrc = activeAudio.getAttribute('src') || '';
-    // Use trackId (not playbackId) so a crossfade handoff still matches while
-    // the server briefly reports buffering=true for the track we already loaded.
-    const alreadyThere = curSrc.includes(encodeURIComponent(trackId));
-    const fadingIn = fadeTrackId === trackId;
-    if (fadingIn) {
-      // Crossfade into this track is loading or running; finish() owns the swap.
-    } else if (alreadyThere) {
-      loadedAudioId = trackId;
-      loadedToken = state.playToken || null;
-      if (state.seekable && !state.buffering) {
-        // Follow the authoritative position after a buffering/crossfade handoff.
-        try { activeAudio.currentTime = Math.max(0, serverPosition() / 1000); } catch (_) { /* metadata not ready */ }
+
+  // Radio mode: one uninterrupted /api/radio stream plays across song
+  // boundaries. Only a new radioEpoch (manual play/pause/seek/skip/queue edit)
+  // reopens it; natural track changes keep playing the same stream.
+  if (radioFailedEpoch !== null && radioFailedEpoch !== state.radioEpoch) {
+    radioFailedEpoch = null;
+    radioRetryNotBefore = 0;
+  }
+  const radioWanted = canUseRadio();
+  let radioRestarted = false;
+  if (radioActive) {
+    if (!track) {
+      stopRadio();
+    } else if (radioEpochLoaded !== state.radioEpoch) {
+      if (radioWanted) {
+        startRadio();
+        radioRestarted = true;
+      } else if (state.playing && !state.buffering && !state.radioReady) {
+        // New song has no radio-ready file: fall back to per-track playback.
+        stopRadio();
+      } else if (!audioForCurrent().paused) {
+        // Preparing next track or paused: stop stale audio, keep the source
+        // loaded so native play still works while the station is paused.
+        audioForCurrent().pause();
       }
-    } else if (state.buffering) {
-      // The new track is still being prepared and the element is not on it yet.
-      // Leave the current element alone until it is ready; this avoids a
-      // pause/resume hiccup during the crossfade handoff.
-    } else {
-      const dur = Number.isFinite(activeAudio.duration) ? activeAudio.duration : 0;
-      const remaining = dur > 0 ? dur - activeAudio.currentTime : Infinity;
-      const nearEnd = remaining <= crossfadeSeconds + 1.5;
-      const canFade = crossfadeSeconds > 0 && state.playing && !localPaused
-        && activeAudio.hasAttribute('src') && !activeAudio.paused && !state.buffering
-        && document.visibilityState === 'visible' && nearEnd
-        && crossfadeBlockedId !== playbackId;
-      if (canFade) {
-        // Preemptive near-end transition; otherwise prefer a clean switch.
+    } else if (state.playing && !state.buffering && !state.radioReady) {
+      // The continuous stream ran out at a song that could not be mixed ahead.
+      stopRadio();
+    } else if (!state.playing && !state.buffering && !audioForCurrent().paused) {
+      audioForCurrent().pause();
+    }
+  } else if (radioWanted) {
+    startRadio();
+    radioRestarted = true;
+  }
+
+  if (!radioActive) {
+    // Per-track playback (fallback for uncached/live tracks, or when the
+    // radio stream failed or is disabled).
+    if (!track) {
+      handoff = null;
+      cancelCrossfade();
+      if (activeAudio.hasAttribute('src')) {
         suppressAudioEvents = true;
-        switchingTrack = true;
-        startCrossfade(track);
-        setTimeout(() => { suppressAudioEvents = false; }, 1000);
-        setTimeout(() => { switchingTrack = false; }, crossfadeSeconds * 1000 + 1000);
-      } else {
-        cancelCrossfade();
-        suppressAudioEvents = true;
-        switchingTrack = true;
         activeAudio.pause();
-        if (playbackId) {
-          activeAudio.src = `/api/stream/${encodeURIComponent(playbackId)}`;
-          activeAudio.load();
-          needPositionFix = true;
+        activeAudio.removeAttribute('src');
+        activeAudio.load();
+        setTimeout(() => { suppressAudioEvents = false; }, 300);
+      }
+      loadedAudioId = null;
+      loadedToken = null;
+    } else if (!handoff && playbackId !== loadedAudioId) {
+      const curSrc = activeAudio.getAttribute('src') || '';
+      // Use trackId (not playbackId) so a crossfade handoff still matches while
+      // the server briefly reports buffering=true for the track we already loaded.
+      const alreadyThere = curSrc.includes(encodeURIComponent(trackId));
+      const fadingIn = fadeTrackId === trackId;
+      if (fadingIn) {
+        // Crossfade into this track is loading or running; finish() owns the swap.
+      } else if (alreadyThere) {
+        loadedAudioId = trackId;
+        loadedToken = state.playToken || null;
+        if (state.seekable && !state.buffering) {
+          // Follow the authoritative position after a buffering/crossfade handoff.
+          try { activeAudio.currentTime = Math.max(0, serverPosition() / 1000); } catch (_) { /* metadata not ready */ }
         }
-        loadedAudioId = playbackId;
-        loadedToken = playbackId ? state.playToken : null;
-        setTimeout(() => { suppressAudioEvents = false; }, 1000);
-        setTimeout(() => { if (!activeAudio.paused) switchingTrack = false; }, 4000);
+      } else if (state.buffering) {
+        // The new track is still being prepared and the element is not on it yet.
+        // Leave the current element alone until it is ready; this avoids a
+        // pause/resume hiccup during the crossfade handoff.
+      } else {
+        const dur = Number.isFinite(activeAudio.duration) ? activeAudio.duration : 0;
+        const remaining = dur > 0 ? dur - activeAudio.currentTime : Infinity;
+        const nearEnd = remaining <= crossfadeSeconds + 1.5;
+        const canFade = crossfadeSeconds > 0 && state.playing && !localPaused
+          && activeAudio.hasAttribute('src') && !activeAudio.paused && !state.buffering
+          && document.visibilityState === 'visible' && nearEnd
+          && crossfadeBlockedId !== playbackId;
+        if (canFade) {
+          // Preemptive near-end transition; otherwise prefer a clean switch.
+          suppressAudioEvents = true;
+          switchingTrack = true;
+          startCrossfade(track);
+          setTimeout(() => { suppressAudioEvents = false; }, 1000);
+          setTimeout(() => { switchingTrack = false; }, crossfadeSeconds * 1000 + 1000);
+        } else {
+          cancelCrossfade();
+          suppressAudioEvents = true;
+          switchingTrack = true;
+          activeAudio.pause();
+          if (playbackId) {
+            activeAudio.src = `/api/stream/${encodeURIComponent(playbackId)}`;
+            activeAudio.load();
+            needPositionFix = true;
+          }
+          loadedAudioId = playbackId;
+          loadedToken = playbackId ? state.playToken : null;
+          setTimeout(() => { suppressAudioEvents = false; }, 1000);
+          setTimeout(() => { if (!activeAudio.paused) switchingTrack = false; }, 4000);
+        }
       }
     }
   }
 
   const cur = audioForCurrent();
-  if (playbackId && state.playing && cur.paused && !localPaused) {
+  if (radioActive) {
+    const live = !radioRestarted && radioEpochLoaded === state.radioEpoch && state.playing
+      && !state.buffering && state.radioReady && !!state.current;
+    if (live && cur.ended) {
+      // The stream's planned songs ran out while the station kept going (or
+      // the next track was still withholding); rejoin at the live position.
+      scheduleRadioReconnect(400);
+    } else if (live && cur.paused && !localPaused) {
+      tryPlay();
+    } else if (!state.playing && !state.buffering && !cur.paused) {
+      cur.pause();
+    }
+  } else if (playbackId && state.playing && cur.paused && !localPaused) {
     console.log('[music] renderPlayer resuming paused track=%s master=%s', state.current?.id, isMaster());
     tryPlay();
   } else if (playbackId && !state.playing && !cur.paused) {
@@ -966,6 +1132,11 @@ function tryPlay(force) {
   playAttemptAt = Date.now();
   const el = audioForCurrent();
   if (!el.hasAttribute('src')) return;
+  if (radioActive && el.ended) {
+    // A finished radio stream needs a fresh connection, not play().
+    scheduleRadioReconnect(400);
+    return;
+  }
   console.log('[music] tryPlay force=%s localPaused=%s master=%s track=%s',
     force, localPaused, isMaster(), state.current?.id);
   const attempt = el.play();
@@ -1073,10 +1244,14 @@ function renderQueue() {
 
 function renderProgress() {
   const el = audioForCurrent();
-  const duration = Number.isFinite(el.duration) && el.duration > 0
-    ? el.duration * 1000 : state.durationMillis;
-  const position = loadedAudioId && Number.isFinite(el.currentTime)
-    ? el.currentTime * 1000 : serverPosition();
+  const duration = radioActive
+    ? (state.durationMillis || 0)
+    : (Number.isFinite(el.duration) && el.duration > 0 ? el.duration * 1000 : state.durationMillis);
+  // The radio audio clock is stream time, not track time; the server clock is
+  // authoritative for per-track position in both modes.
+  const position = radioActive
+    ? Math.max(0, Math.min(serverPosition(), duration || serverPosition()))
+    : (loadedAudioId && Number.isFinite(el.currentTime) ? el.currentTime * 1000 : serverPosition());
   qs('time-current').textContent = formatTime(position);
   qs('time-total').textContent = formatTime(duration);
   const pct = duration > 0 ? Math.max(0, Math.min(100, (position / duration) * 100)) : 0;
@@ -1084,15 +1259,24 @@ function renderProgress() {
   const miniBar = qs('mini-progress-bar');
   if (miniBar) miniBar.style.width = `${pct}%`;
 
-  if ('mediaSession' in navigator && navigator.mediaSession.setPositionState
-      && loadedAudioId && Number.isFinite(el.duration) && el.duration > 0) {
-    try {
-      navigator.mediaSession.setPositionState({
-        duration: el.duration,
-        position: Math.min(Math.max(el.currentTime, 0), el.duration),
-        playbackRate: el.playbackRate || 1,
-      });
-    } catch (_) { /* some browsers reject while metadata is loading */ }
+  if ('mediaSession' in navigator && navigator.mediaSession.setPositionState) {
+    if (radioActive && duration > 0) {
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: duration / 1000,
+          position: Math.min(Math.max(position / 1000, 0), duration / 1000),
+          playbackRate: 1,
+        });
+      } catch (_) { /* some browsers reject while metadata is loading */ }
+    } else if (!radioActive && loadedAudioId && Number.isFinite(el.duration) && el.duration > 0) {
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: el.duration,
+          position: Math.min(Math.max(el.currentTime, 0), el.duration),
+          playbackRate: el.playbackRate || 1,
+        });
+      } catch (_) { /* some browsers reject while metadata is loading */ }
+    }
   }
 }
 
@@ -1349,7 +1533,7 @@ qs('key-release').addEventListener('click', async () => {
 });
 
 function maybeStartCrossfade() {
-  if (!isMaster() || fadeRaf || fadeTrackId || !crossfadeSeconds || !state.playing || localPaused) return;
+  if (radioActive || !isMaster() || fadeRaf || fadeTrackId || !crossfadeSeconds || !state.playing || localPaused) return;
   if (document.visibilityState !== 'visible') return;
   if (!state.queue.length || !state.current || state.buffering || !state.playToken) return;
   const el = audioForCurrent();
@@ -1368,6 +1552,7 @@ function maybeStartCrossfade() {
 function onLoadedMetadata(event) {
   const el = event.target;
   if (el !== activeAudio) return;
+  if (radioActive) return; // stream metadata is not the track's duration
   if (state.seekable && state.positionMillis > 1500) {
     try { el.currentTime = serverPosition() / 1000; } catch (_) { /* not ready */ }
   }
@@ -1385,7 +1570,7 @@ audio.addEventListener('loadedmetadata', onLoadedMetadata);
 audioNext.addEventListener('loadedmetadata', onLoadedMetadata);
 
 function onCanPlay(event) {
-  if (event.target !== activeAudio) return;
+  if (event.target !== activeAudio || radioActive) return;
   if (needPositionFix) { correctPosition(true); needPositionFix = false; }
 }
 audio.addEventListener('canplay', onCanPlay);
@@ -1393,6 +1578,7 @@ audioNext.addEventListener('canplay', onCanPlay);
 
 function onSeeked(event) {
   if (event.target !== activeAudio || suppressAudioEvents) return;
+  if (radioActive) return; // live radio cannot seek; master uses /api/player/seek
   const el = event.target;
   if (isMaster()) {
     if (loadedAudioId && state.playToken) {
@@ -1420,6 +1606,18 @@ function onPlay(event) {
     console.log('[music] onPlay suppressed (suppressAudioEvents=true) track=%s', state.current?.id);
     return;
   }
+  if (radioActive) {
+    updateListenPrompt();
+    updateMediaSession();
+    if (!state.playing) {
+      // Master pressed native play after a pause; listeners cannot start the
+      // station. Stop the stale live buffer and let the server's new epoch
+      // reopen the stream at the live position.
+      audioForCurrent().pause();
+      if (isMaster()) api('/api/player/play', { clientId }).catch(console.error);
+    }
+    return;
+  }
   console.log('[music] onPlay master=%s state.playing=%s localPaused=%s buffering=%s track=%s',
     isMaster(), state?.playing, localPaused, state?.buffering, state.current?.id);
   if (!isMaster()) {
@@ -1442,7 +1640,8 @@ function onPlay(event) {
 function onPause(event) {
   if (event.target !== activeAudio || suppressAudioEvents) return;
   const el = event.target;
-  const nearEnd = Number.isFinite(el.duration) && el.duration > 0
+  const matchesTrack = audioMatchesTrack();
+  const nearEnd = !radioActive && Number.isFinite(el.duration) && el.duration > 0
     && el.currentTime >= el.duration - 0.75;
   const reasons = [];
   if (!isMaster()) reasons.push('listener');
@@ -1450,7 +1649,7 @@ function onPause(event) {
   if (el.ended) reasons.push('ended');
   if (nearEnd) reasons.push('nearEnd');
   if (state.buffering) reasons.push('buffering');
-  if (loadedAudioId !== state.current?.id) reasons.push('trackMismatch');
+  if (!matchesTrack) reasons.push('trackMismatch');
   if (document.visibilityState !== 'visible') reasons.push('pageHidden');
   console.log('[music] onPause master=%s visibility=%s localPaused=%s playing=%s seekable=%s '
     + 'track=%s currentTime=%.3f duration=%s reasons=%s',
@@ -1462,10 +1661,11 @@ function onPause(event) {
     // Listeners cannot pause; if the browser paused their media (background,
     // OS media controls), immediately resume so they keep following the station.
     if (state && state.playing && !switchingTrack && !el.ended && !nearEnd
-        && !state.buffering && loadedAudioId === state.current?.id) {
+        && !state.buffering && matchesTrack) {
       localPaused = false;
-      correctPosition(true);
+      if (!radioActive) correctPosition(true);
       tryPlay(true);
+      if (document.visibilityState !== 'visible') scheduleHiddenResume();
       updateMediaSession();
     }
     return;
@@ -1480,7 +1680,7 @@ function onPause(event) {
   // visibilitychange also resumes if the browser blocked background play.
   if (document.visibilityState !== 'visible') {
     if (state.playing && !localPaused && !switchingTrack && !el.ended && !nearEnd
-        && !state.buffering && loadedAudioId === state.current?.id
+        && !state.buffering && matchesTrack
         && Date.now() - lastPauseAt >= 1500) {
       console.log('[music] onPause master hidden: scheduling local resume track=%s', state.current?.id);
       scheduleHiddenResume();
@@ -1489,7 +1689,7 @@ function onPause(event) {
     }
     return;
   }
-  if (switchingTrack || el.ended || nearEnd || state.buffering || loadedAudioId !== state.current?.id) {
+  if (switchingTrack || el.ended || nearEnd || state.buffering || !matchesTrack) {
     console.log('[music] onPause master ignored (' + reasons.join(',') + ')');
     return;
   }
@@ -1499,6 +1699,14 @@ function onPause(event) {
 }
 function onEnded(event) {
   if (event.target !== activeAudio) return;
+  if (radioActive) {
+    if (tearingDownRadio) return;
+    // The stream's planned songs ran out (or server state moved on during the
+    // last track); rejoin at the live position instead of reporting an ending.
+    console.log('[music] radio stream ended; rejoining at live position');
+    scheduleRadioReconnect(400);
+    return;
+  }
   if (!isMaster() || !state.playToken || suppressAudioEvents) return;
   // A crossfade (loading or fading) owns the transition and reports the offset itself.
   if (fadeTrackId || fadeRaf) return;
@@ -1512,6 +1720,17 @@ for (const el of [audio, audioNext]) {
   el.addEventListener('pause', onPause);
   el.addEventListener('ended', onEnded);
   el.addEventListener('error', () => {
+    if (radioActive && el === activeAudio) {
+      if (tearingDownRadio) return;
+      // Radio stream failed (server error, network, missing cache file). Fall
+      // back to per-track playback for this epoch and retry radio periodically.
+      console.log('[music] radio stream error; falling back to per-track playback');
+      radioFailedEpoch = state.radioEpoch ?? 0;
+      radioRetryNotBefore = Date.now() + 15000;
+      stopRadio();
+      renderPlayer();
+      return;
+    }
     if (el !== fadeAudio || !fadeTrackId) return;
     // The incoming stream failed to load (missing/evicted file); fall back to
     // a normal switch instead of leaving the crossfade stuck mid-handoff.
@@ -1536,7 +1755,7 @@ function scheduleHiddenResume() {
     hiddenResumeAttempts += 1;
     if (document.visibilityState === 'visible') return; // visibilitychange handles it
     if (!state || !state.playing || localPaused || state.buffering) return;
-    if (!loadedAudioId || loadedAudioId !== state.current?.id) return;
+    if (!audioMatchesTrack()) return;
     if (switchingTrack || fadeTrackId || handoff) return;
     const el = audioForCurrent();
     if (el.paused && !el.ended && Date.now() - lastPauseAt >= 1500) {
@@ -1566,7 +1785,7 @@ document.addEventListener('visibilitychange', () => {
     refreshLibraryIfChanged();
     // Master tab may have been paused by the browser while backgrounded.
     // Nudge playback back to the server-authoritative state.
-    if (isMaster() && state.playing && !state.buffering && state.current && loadedAudioId === state.current.id) {
+    if (isMaster() && state.playing && !state.buffering && state.current && audioMatchesTrack()) {
       const cur = audioForCurrent();
       if (cur.paused && !localPaused && Date.now() - lastPauseAt >= 1500) {
         console.log('[music] visibilitychange master resuming track=%s', state.current.id);
@@ -1575,8 +1794,8 @@ document.addEventListener('visibilitychange', () => {
         console.log('[music] visibilitychange master resume suppressed: paused %dms ago', Date.now() - lastPauseAt);
       }
     } else if (!isMaster() && state.playing && !localPaused) {
-      console.log('[music] visibilitychange listener correcting position track=%s', state.current?.id);
-      correctPosition(true);
+      if (!radioActive) correctPosition(true);
+      console.log('[music] visibilitychange listener resuming/correcting track=%s', state.current?.id);
       tryPlay(true);
     }
   } else if (finishCrossfade) {
@@ -1601,7 +1820,7 @@ setInterval(refreshLibraryIfChanged, 10000);
 setInterval(() => refreshDownloadProgress(false), 1500);
 
 setInterval(() => {
-  if (!isMaster() && state.playing && state.seekable) correctPosition(false);
+  if (!isMaster() && !radioActive && state.playing && state.seekable) correctPosition(false);
 }, 3000);
 
 // The master is the source of truth for playback position. Report its actual
@@ -1609,6 +1828,7 @@ setInterval(() => {
 // drifting apart and the server advancing tracks early). The master's own audio
 // is never snapped, so it never skips.
 setInterval(() => {
+  if (radioActive) return; // the server clock drives radio; never report stream time
   if (!isMaster() || !state.playing || !state.seekable || !loadedAudioId || !state.playToken) return;
   if (fadeTrackId || switchingTrack || handoff) return;
   // Only report for the audio that matches the server's current track/token.

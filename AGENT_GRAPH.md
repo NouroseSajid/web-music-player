@@ -15,6 +15,9 @@ flowchart LR
   sub SpringBoot[music-web Spring Boot :8081]
     API[ApiController /api/*]
     SC[StreamController /api/stream/{id}]
+    RC[RadioController /api/radio]
+    RS[RadioStreamService]
+    MP[MediaProbeService]
     EH[ApiExceptionHandler]
     PS[PlayerService]
     QS[QueueService]
@@ -38,7 +41,15 @@ flowchart LR
   end
 
   UI -->|REST commands| API
-  UI -->|audio src| SC
+  UI -->|audio src: per-track fallback| SC
+  UI -->|audio src: continuous stream| RC
+  RC --> RS
+  RS --> PS
+  RS --> LS
+  RS --> Cache
+  RS --> Ffmpeg[ffmpeg]
+  LS --> MP
+  MP --> Ffprobe[ffprobe]
   SSE -->|SSE events| ES
   API --> PS
   API --> CS
@@ -70,7 +81,8 @@ flowchart LR
 - **Cache-before-play**: `PlayerService.prepare()` calls `CacheService.ensureReady()` before making a track playable; on cache failure it falls back to live stream with `seekable=false`.
 - **Background prefetch**: after a track becomes ready (and on every enqueue/move), `PlayerService` prefetches next 5 queue tracks through `CacheService.prefetch()`. `CacheService` uses two single-thread executors: playback-critical downloads never wait behind the paced background queue (background starts are ~8s apart; a background download needed by playback is promoted to the urgent executor). `prefetch()` marks tracks `QUEUED` *before* starting downloads so a fast failure cannot be overwritten back to a stuck `QUEUED`.
 - **Fresh queue metadata**: queue entries store the enqueue-time `Track` snapshot, but `PlayerService.state()` (and prefetch) re-resolve queued tracks from `LibraryService` by id. Clients rely on `state.queue[i].track.cachedFileName` (e.g. to allow preemptive crossfade) and must see cache/status updates without re-enqueueing.
-- **Crossfade handoff**: master calls `POST /api/player/crossfade` (`beginCrossfade`) to hold the server's natural advance, then `POST /api/player/finished` with the already-played offset; `PlayerService.finished(token, offset)` rejects stale tokens and starts the next track at that offset. The client tracks `loadedToken`/`loadedAudioId` and ignores stale snapshots until its handoff lands.
+- **Continuous radio stream**: `/api/radio` returns one long MP3 per listener, built by `RadioStreamService` with ffmpeg (`acrossfade`/`concat` + `libmp3lame`). `PlayerService.radioPlan()` snapshots the current track from its live position plus the longest consecutive prefix of ready (local/cached, known-duration) queued tracks, with the same clamped crossfade length the server clock uses for natural advance. Natural track changes start the next clock at `radioHandoffOffset()` (the crossfade length) and keep `radioEpoch` unchanged, so the listener's stream plays straight through song boundaries without JavaScript. Manual timeline/queue changes (`play`, `pause`, `seek`, `skip`, `stop`, `playNow`, enqueue/remove/clear/move) bump `radioEpoch` and make clients reopen the stream at the new live position. Joining inside the final crossfade starts directly on the next track at offset `fade - remaining`. Uncached/live-fallback tracks end the plan; clients then reconnect or fall back to per-track `/api/stream/{id}`. `PlayerState.radioReady` requires a local/cached file with a known duration; `MediaProbeService` (ffprobe) records durations on upload, cache-ready, and background backfill. Radio clients gate off the legacy `/player/report`, `/player/finished`, client crossfade, and audio-clock progress.
+- **Crossfade handoff (legacy per-track fallback)**: master calls `POST /api/player/crossfade` (`beginCrossfade`) to hold the server's natural advance, then `POST /api/player/finished` with the already-played offset; `PlayerService.finished(token, offset)` rejects stale tokens and starts the next track at that offset. The client tracks `loadedToken`/`loadedAudioId` and ignores stale snapshots until its handoff lands.
 - **Version-aware matching**: `Track.fingerprint()` keeps version markers inside brackets (`Live`, `Remix`, `Acoustic`, `Cover`, `Remastered`, `8D`, ...) and strips upload noise (`Official Video`, `HD`, `feat.`), so auto-linking does not collapse distinct recordings.
 - **Library refresh**: cache work changes `data/library.json` without a player event, so the master tab polls `/api/library` every 10s while visible and re-renders only when the signature changes.
 - **Mobile tab shell**: phones show one of three views at a time (`Player`, `Queue`, `Library`) with a fixed bottom bar. The queue list is the only scrolling region in the Queue tab; the current song is pinned above it. A mini player appears above the tab bar while browsing Queue/Library. On desktop all views are laid out together and the queue is a sticky, internally scrolling column.
@@ -89,6 +101,9 @@ flowchart LR
 | `src/main/resources/static/styles.css` | Mobile-first tabbed layout, internal list scrolling, desktop grid. |
 | `src/main/java/.../web/ApiController.java` | REST API. Mutating player/library endpoints require master; admin endpoints require `X-Admin-Token`. |
 | `src/main/java/.../web/StreamController.java` | Serves `/api/stream/{trackId}`. Prefers cached/local file via `AudioStreamService`; falls back to live yt-dlp stream. |
+| `src/main/java/.../web/RadioController.java` | Serves `/api/radio` (GET/HEAD), the continuous MP3 stream; public. |
+| `src/main/java/.../service/RadioStreamService.java` | Builds the ffmpeg command from `RadioPlan`, streams one process per listener, destroys processes on disconnect/shutdown. |
+| `src/main/java/.../service/MediaProbeService.java` | ffprobe duration lookup for local uploads and cached files (needed for radio readiness). |
 | `src/main/java/.../service/PlayerService.java` | Playback state machine, queue advancement, server tick, preparation, prefetch next 5. |
 | `src/main/java/.../service/QueueService.java` | Priority/normal two-queue; `peek(n)` used for prefetch. |
 | `src/main/java/.../service/ControlService.java` | Master/slave registry, key claim, instant request, disconnect grace, personalized snapshots. |
@@ -138,6 +153,8 @@ Server reads `web.env` via `ecosystem.config.cjs` and Spring properties:
 - `CLOCK_TICK_MS` - player clock tick, default 500ms in properties.
 - `IDLE_FREEZE_SECONDS` - freeze the clock after this long with zero listeners; default 0 (never freeze).
 - `musicweb.cache-threshold` - natural-finish caching threshold.
+- `RADIO_ENABLED` - enable the continuous `/api/radio` stream (default true; false = per-track playback only).
+- `RADIO_CROSSFADE_SECONDS` - server-side crossfade for the radio stream/clock (default 6, clamped per track; 0 = hard cuts).
 
 ## Deploy
 
