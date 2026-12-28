@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.annotation.Autowired;
 
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -18,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -194,6 +196,16 @@ class PlayerServiceTest {
 
         player.stop();
         assertTrue(player.state().queue().isEmpty());
+    }
+
+    @Test
+    void springKnowsWhichConstructorToUseWhenClockOverloadExists() throws Exception {
+        if (PlayerService.class.getDeclaredConstructors().length > 1) {
+            var publicCtor = PlayerService.class.getConstructor(
+                    LibraryService.class, EventService.class, CacheService.class, long.class);
+            assertNotNull(publicCtor.getAnnotation(Autowired.class),
+                    "Spring needs @Autowired when PlayerService has a second (test) constructor");
+        }
     }
 
     @Test

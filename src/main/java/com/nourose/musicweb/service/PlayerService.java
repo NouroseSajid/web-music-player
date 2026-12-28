@@ -7,6 +7,7 @@ import com.nourose.musicweb.model.Track;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -61,6 +62,7 @@ public class PlayerService {
     /** Epoch millis until which the natural end-of-track advance is held for an in-progress crossfade. */
     private volatile long crossfadeHoldUntil;
 
+    @Autowired
     public PlayerService(LibraryService library, EventService events, CacheService cache,
                          @Value("${musicweb.clock.idle-freeze-seconds:120}") long idleFreezeSeconds) {
         this(library, events, cache, idleFreezeSeconds, System::currentTimeMillis);
