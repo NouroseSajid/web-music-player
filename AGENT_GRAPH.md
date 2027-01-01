@@ -81,7 +81,7 @@ flowchart LR
 - **Cache-before-play**: `PlayerService.prepare()` calls `CacheService.ensureReady()` before making a track playable; on cache failure it falls back to live stream with `seekable=false`.
 - **Background prefetch**: after a track becomes ready (and on every enqueue/move), `PlayerService` prefetches next 5 queue tracks through `CacheService.prefetch()`. `CacheService` uses two single-thread executors: playback-critical downloads never wait behind the paced background queue (background starts are ~8s apart; a background download needed by playback is promoted to the urgent executor). `prefetch()` marks tracks `QUEUED` *before* starting downloads so a fast failure cannot be overwritten back to a stuck `QUEUED`.
 - **Fresh queue metadata**: queue entries store the enqueue-time `Track` snapshot, but `PlayerService.state()` (and prefetch) re-resolve queued tracks from `LibraryService` by id. Clients rely on `state.queue[i].track.cachedFileName` (e.g. to allow preemptive crossfade) and must see cache/status updates without re-enqueueing.
-- **Continuous radio stream**: `/api/radio` returns one long MP3 per listener, built by `RadioStreamService` with ffmpeg (`acrossfade`/`concat` + `libmp3lame`). `PlayerService.radioPlan()` snapshots the current track from its live position plus the longest consecutive prefix of ready (local/cached, known-duration) queued tracks, with the same clamped crossfade length the server clock uses for natural advance. Natural track changes start the next clock at `radioHandoffOffset()` (the crossfade length) and keep `radioEpoch` unchanged, so the listener's stream plays straight through song boundaries without JavaScript. Manual timeline/queue changes (`play`, `pause`, `seek`, `skip`, `stop`, `playNow`, enqueue/remove/clear/move) bump `radioEpoch` and make clients reopen the stream at the new live position. Joining inside the final crossfade starts directly on the next track at offset `fade - remaining`. Uncached/live-fallback tracks end the plan; clients then reconnect or fall back to per-track `/api/stream/{id}`. `PlayerState.radioReady` requires a local/cached file with a known duration; `MediaProbeService` (ffprobe) records durations on upload, cache-ready, and background backfill. Radio clients gate off the legacy `/player/report`, `/player/finished`, client crossfade, and audio-clock progress.
+- **Shared radio stream (148IQ design)**: `/api/radio` is a single station-wide broadcast. `RadioStreamService` runs one producer thread with one ffmpeg at a time encoding `PlayerService.broadcastAt(serverMillis)` (hard cuts, no crossfade) into raw CBR MP3 frames stamped with broadcast time in a ring; listeners are paced fan-out readers (frames sent ~300 ms early, lagging readers skip to live). No listeners or nothing audible → no ffmpeg and an empty ring. The listener cursor only moves forward. `skip`/`playNow` schedule a switch at `switchAt = clamp(now + musicweb.radio.skip-lead-ms (default 1500), now, trackEnd)`; natural advances anchor the next track exactly at the boundary. The pending target stays in the queue (`QueueService.peekNext()`/`take(entryId)`); double-skip retargets, pause/discard leaves it queued, `playNow`/remove/clear cancel. `timelineSeq` bumps on timeline edits (schedule/activate/start/prepare-ready/play/pause/seek/stop/cancel); `timelineRevision` bumps on any future-mapping change and makes the producer drop unsent frames (`> now + PREFILL_MS`) and regenerate; `streamCutSeq` bumps only on `pause`/resume-`play`/`seek`/`stop`/`start` (buffered audio invalid) — never on skip, queue edits or natural advance. Clients keep one stream open keyed on `streamCutSeq` (reopen only when it changes or on error), fall back to `/api/stream/{id}` for uncached/live tracks, and read `radioReady`, `timelineSeq`, `trackStartAtServerMs`, `switchAtServerMs`, `switchToTrackId`, `streamCutSeq` from state and `position` SSE events. Radio clients gate off the legacy `/player/report`, `/player/finished`, client crossfade, and audio-clock progress. `PlayerState.radioReady` requires a local/cached file with a known duration; `MediaProbeService` (ffprobe) records durations on upload, cache-ready, and background backfill.
 - **Crossfade handoff (legacy per-track fallback)**: master calls `POST /api/player/crossfade` (`beginCrossfade`) to hold the server's natural advance, then `POST /api/player/finished` with the already-played offset; `PlayerService.finished(token, offset)` rejects stale tokens and starts the next track at that offset. The client tracks `loadedToken`/`loadedAudioId` and ignores stale snapshots until its handoff lands.
 - **Version-aware matching**: `Track.fingerprint()` keeps version markers inside brackets (`Live`, `Remix`, `Acoustic`, `Cover`, `Remastered`, `8D`, ...) and strips upload noise (`Official Video`, `HD`, `feat.`), so auto-linking does not collapse distinct recordings.
 - **Library refresh**: cache work changes `data/library.json` without a player event, so the master tab polls `/api/library` every 10s while visible and re-renders only when the signature changes.
@@ -90,7 +90,7 @@ flowchart LR
 - **Collapsible long lists**: playlist tracks live inside `<details>` (`Show N songs`) and the opened list is capped/scrollable; the downloaded-songs list has a client-side filter. This keeps long playlists from turning the library into an endless page.
 - **Media Session**: the client sets `navigator.mediaSession` metadata/playbackState and action handlers, and keeps the previous audio source loaded while the next track prepares, so the OS media notification survives track switches and background play.
 - **SSE**: `EventService` publishes `state` and personalized `control` events to each connected client. `/api/events?clientId=...` also calls `control.ping()` on reconnect. The initial snapshot is queued before the emitter becomes visible to publishers, so a broadcast cannot overtake it. Errors are normalized to `{"error": "..."}` by `ApiExceptionHandler` (including `ResponseStatusException`).
-- **Tests**: `src/test/java` has JUnit 5 + Mockito tests for `Track`, `QueueService`, `LibraryService`, `CacheService`, and `PlayerService` (clock injected via package-private constructor). Run with Maven `clean package`; no local Java needed (build on the server).
+- **Tests**: `src/test/java` has JUnit 5 + Mockito tests for `Track`, `QueueService`, `LibraryService`, `CacheService`, `PlayerService` (clock injected via package-private constructor), `RadioStreamService`, and `MediaProbeService`. Run with Maven `clean package`; no local Java needed (build on the server).
 
 ## Important files
 
@@ -101,11 +101,11 @@ flowchart LR
 | `src/main/resources/static/styles.css` | Mobile-first tabbed layout, internal list scrolling, desktop grid. |
 | `src/main/java/.../web/ApiController.java` | REST API. Mutating player/library endpoints require master; admin endpoints require `X-Admin-Token`. |
 | `src/main/java/.../web/StreamController.java` | Serves `/api/stream/{trackId}`. Prefers cached/local file via `AudioStreamService`; falls back to live yt-dlp stream. |
-| `src/main/java/.../web/RadioController.java` | Serves `/api/radio` (GET/HEAD), the continuous MP3 stream; public. |
-| `src/main/java/.../service/RadioStreamService.java` | Builds the ffmpeg command from `RadioPlan`, streams one process per listener, destroys processes on disconnect/shutdown. |
+| `src/main/java/.../web/RadioController.java` | Serves `/api/radio` (GET/HEAD), the shared MP3 broadcast; public. |
+| `src/main/java/.../service/RadioStreamService.java` | Single station-wide producer (one ffmpeg, timestamped CBR MP3 frame ring) + paced fan-out listeners; idles with no listeners; destroys ffmpeg on cut/shutdown. |
 | `src/main/java/.../service/MediaProbeService.java` | ffprobe duration lookup for local uploads and cached files (needed for radio readiness). |
-| `src/main/java/.../service/PlayerService.java` | Playback state machine, queue advancement, server tick, preparation, prefetch next 5. |
-| `src/main/java/.../service/QueueService.java` | Priority/normal two-queue; `peek(n)` used for prefetch. |
+| `src/main/java/.../service/PlayerService.java` | Playback state machine, timeline (`broadcastAt`/scheduled switches/`timelineRevision`/`cutSeq`), queue advancement, server tick, preparation, prefetch next 5. |
+| `src/main/java/.../service/QueueService.java` | Priority/normal two-queue; `peek(n)` for prefetch, `peekNext()`/`take(entryId)` for pending broadcast switches. |
 | `src/main/java/.../service/ControlService.java` | Master/slave registry, key claim, instant request, disconnect grace, personalized snapshots. |
 | `src/main/java/.../service/EventService.java` | SSE emitters, state/control publish, heartbeat. |
 | `src/main/java/.../service/CacheService.java` | Background download queue, `ensureReady`, paced `prefetch`, retry, cache threshold after natural finish, LRU eviction (last stream access via `touch()` + file mtime). |
@@ -113,7 +113,7 @@ flowchart LR
 | `src/main/java/.../service/AudioStreamService.java` | Byte-range/local file streaming with correct content type/length. |
 | `src/main/java/.../service/YtDlpAudioService.java` | yt-dlp download/stream integration. |
 | `src/main/java/.../service/LavalinkSearchService.java` | YouTube/SoundCloud search via Lavalink. |
-| `src/main/java/.../model/*` | `Track`, `PlayerState`, `ControlState`, `QueueEntry`, `Playlist`, `LibrarySnapshot`, etc. |
+| `src/main/java/.../model/*` | `Track`, `PlayerState`, `BroadcastPoint`, `ControlState`, `QueueEntry`, `Playlist`, `LibrarySnapshot`, etc. |
 
 ## Main API flow
 
@@ -153,8 +153,8 @@ Server reads `web.env` via `ecosystem.config.cjs` and Spring properties:
 - `CLOCK_TICK_MS` - player clock tick, default 500ms in properties.
 - `IDLE_FREEZE_SECONDS` - freeze the clock after this long with zero listeners; default 0 (never freeze).
 - `musicweb.cache-threshold` - natural-finish caching threshold.
-- `RADIO_ENABLED` - enable the continuous `/api/radio` stream (default true; false = per-track playback only).
-- `RADIO_CROSSFADE_SECONDS` - server-side crossfade for the radio stream/clock (default 6, clamped per track; 0 = hard cuts).
+- `RADIO_ENABLED` - enable the shared `/api/radio` stream (default true; false = per-track playback only).
+- `RADIO_SKIP_LEAD_MS` - how far ahead a skip/playNow cut is scheduled in the shared stream (default 1500 ms; natural advances align to the track boundary). `musicweb.radio.crossfade-seconds`/`RADIO_CROSSFADE_SECONDS` is no longer used by the broadcast chain (hard cuts only).
 
 ## Deploy
 

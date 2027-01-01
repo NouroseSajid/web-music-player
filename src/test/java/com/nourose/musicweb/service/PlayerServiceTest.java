@@ -1,8 +1,9 @@
 package com.nourose.musicweb.service;
 
+import com.nourose.musicweb.model.BroadcastPoint;
 import com.nourose.musicweb.model.InsertMode;
 import com.nourose.musicweb.model.PlayerState;
-import com.nourose.musicweb.model.RadioPlan;
+import com.nourose.musicweb.model.QueueEntry;
 import com.nourose.musicweb.model.Track;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -12,6 +13,8 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.beans.factory.annotation.Autowired;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Modifier;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -98,6 +101,10 @@ class PlayerServiceTest {
         return null;
     }
 
+    private static String offsetTrack(BroadcastPoint point) {
+        return point == null ? "null" : point.track().id() + "@" + point.offsetMillis();
+    }
+
     @Test
     void tickAdvancesToNextTrackWhenDurationElapses() throws Exception {
         Track a = local("a", 1000);
@@ -112,7 +119,9 @@ class PlayerServiceTest {
         clock.addAndGet(1000);
         player.tick();
 
-        assertEquals("b", player.state().current().id());
+        PlayerState state = player.state();
+        assertEquals("b", state.current().id());
+        assertEquals(0, state.positionMillis());
         awaitReady("b");
         verify(library).recordPlay("a");
         verify(cache).afterNaturalFinish(any());
@@ -204,13 +213,20 @@ class PlayerServiceTest {
     }
 
     @Test
-    void springKnowsWhichConstructorToUseWhenClockOverloadExists() throws Exception {
-        if (PlayerService.class.getDeclaredConstructors().length > 1) {
-            var publicCtor = PlayerService.class.getConstructor(
-                    LibraryService.class, EventService.class, CacheService.class, long.class, long.class);
-            assertNotNull(publicCtor.getAnnotation(Autowired.class),
-                    "Spring needs @Autowired when PlayerService has a second (test) constructor");
+    void springUsesTheSingleAnnotatedPublicConstructor() {
+        Constructor<?>[] ctors = PlayerService.class.getDeclaredConstructors();
+        Constructor<?> annotated = null;
+        int annotatedCount = 0;
+        for (Constructor<?> ctor : ctors) {
+            if (ctor.isAnnotationPresent(Autowired.class)) {
+                annotated = ctor;
+                annotatedCount += 1;
+            }
         }
+        assertEquals(1, annotatedCount, "Spring needs exactly one @Autowired constructor");
+        assertNotNull(annotated);
+        assertTrue(Modifier.isPublic(annotated.getModifiers()),
+                "Spring's @Autowired constructor must be public");
     }
 
     @Test
@@ -230,54 +246,176 @@ class PlayerServiceTest {
     }
 
     @Test
-    void radioPlanCrossfadesAndJoinsMidFadeAtNextTrackOffset() throws Exception {
-        Track a = local("a", 60_000);
-        Track b = local("b", 60_000);
+    void statePublishesContiguousTimelineAnchorsAcrossNaturalBoundary() throws Exception {
+        Track a = local("a", 1000);
+        Track b = local("b", 2000);
         tracks.put("a", a);
         tracks.put("b", b);
 
+        long t0 = clock.get();
         player.enqueue(a, InsertMode.NORMAL);
-        awaitReady("a");
-        player.enqueue(b, InsertMode.NORMAL);
-        PlayerState ready = player.state();
+        PlayerState ready = awaitReady("a");
+        assertEquals(t0, ready.updatedAt());
         assertTrue(ready.radioReady());
-        long epoch = ready.radioEpoch();
+        assertEquals(0, ready.positionMillis());
+        assertEquals(t0, ready.trackStartAtServerMs());
+        assertEquals(0, ready.switchAtServerMs());
+        assertNull(ready.switchToTrackId());
+        long seq = ready.timelineSeq();
+        long cut = ready.streamCutSeq();
+        assertTrue(seq > 0 && cut > 0);
 
-        RadioPlan plan = player.radioPlan();
-        assertEquals(2, plan.segments().size());
-        assertEquals("a", plan.segments().get(0).track().id());
-        assertEquals(0, plan.segments().get(0).startOffsetMillis());
-        assertEquals(6_000, plan.segments().get(0).fadeOutMillis());
-        assertEquals("b", plan.segments().get(1).track().id());
-        assertEquals(0, plan.segments().get(1).startOffsetMillis());
-        assertEquals(0, plan.segments().get(1).fadeOutMillis());
+        player.enqueue(b, InsertMode.NORMAL);
+        PlayerState queued = player.state();
+        assertEquals(seq, queued.timelineSeq(), "queue edits must not redefine the timeline");
+        assertEquals(cut, queued.streamCutSeq(), "queue edits must not cut the broadcast");
 
-        // 56.5 s into a 60 s song: 3.5 s of a 6 s crossfade remain, so B is 2.5 s in.
-        clock.addAndGet(56_500);
+        // The audio chain and the server clock agree at every instant.
+        assertEquals("a@500", offsetTrack(player.broadcastAt(t0 + 500)));
+        assertEquals("b@0", offsetTrack(player.broadcastAt(t0 + 1000)));
+        assertEquals("b@1500", offsetTrack(player.broadcastAt(t0 + 2500)));
+        assertNull(player.broadcastAt(t0 + 3000));
+
+        clock.set(t0 + 1500);
         player.tick();
-        assertEquals("a", player.state().current().id());
-        RadioPlan midFade = player.radioPlan();
-        assertEquals(1, midFade.segments().size(), "joining mid-fade starts on the incoming song");
-        assertEquals("b", midFade.segments().get(0).track().id());
-        assertEquals(2_500, midFade.segments().get(0).startOffsetMillis());
-
-        // Natural end: server starts B at the already-heard crossfade offset,
-        // and the radio epoch stays put so listeners keep their stream.
-        clock.addAndGet(3_500);
-        player.tick();
-        assertEquals("b", player.state().current().id());
-        PlayerState next = awaitReady("b");
-        assertEquals(6_000, next.positionMillis());
-        assertEquals(epoch, next.radioEpoch());
-        assertEquals("b", player.radioPlan().segments().get(0).track().id());
-        assertEquals(6_000, player.radioPlan().segments().get(0).startOffsetMillis());
+        PlayerState next = player.state();
+        assertEquals("b", next.current().id());
+        assertEquals(500, next.positionMillis());
+        assertEquals(t0 + 1000, next.trackStartAtServerMs());
+        assertEquals(t0 + 1500, next.updatedAt());
+        assertEquals(cut, next.streamCutSeq(), "natural advances keep the shared stream");
+        assertTrue(next.timelineSeq() > seq);
+        assertEquals("b@500", offsetTrack(player.broadcastAt(t0 + 1500)));
+        verify(library).recordPlay("a");
     }
 
     @Test
-    void radioEpochBumpsOnManualChangesButNotNaturalAdvance() throws Exception {
-        Track a = local("a", 1_000);
-        Track b = local("b", 2_000);
-        Track c = local("c", 3_000);
+    void skipSchedulesServerTimedSwitchWithoutCuttingStream() throws Exception {
+        Track a = local("a", 10_000);
+        Track b = local("b", 10_000);
+        tracks.put("a", a);
+        tracks.put("b", b);
+
+        long t0 = clock.get();
+        player.enqueue(a, InsertMode.NORMAL);
+        awaitReady("a");
+        player.enqueue(b, InsertMode.NORMAL);
+        long seq = player.state().timelineSeq();
+        long cut = player.state().streamCutSeq();
+
+        player.skip();
+        PlayerState pending = player.state();
+        assertEquals("a", pending.current().id());
+        assertEquals(t0 + 1500, pending.switchAtServerMs());
+        assertEquals("b", pending.switchToTrackId());
+        assertEquals(1, pending.queue().size(), "target stays visible until it takes over");
+        assertTrue(pending.timelineSeq() > seq);
+        assertEquals(cut, pending.streamCutSeq(), "a scheduled skip must not reconnect listeners");
+
+        assertEquals("a@1490", offsetTrack(player.broadcastAt(t0 + 1490)));
+        assertEquals("b@0", offsetTrack(player.broadcastAt(t0 + 1500)));
+        assertEquals("b@400", offsetTrack(player.broadcastAt(t0 + 1900)));
+
+        clock.set(t0 + 1000);
+        player.tick();
+        PlayerState beforeSwitch = player.state();
+        assertEquals("a", beforeSwitch.current().id());
+        assertEquals(1000, beforeSwitch.positionMillis());
+        assertEquals(t0 + 1500, beforeSwitch.switchAtServerMs());
+
+        clock.set(t0 + 1500);
+        player.tick();
+        PlayerState switched = player.state();
+        assertEquals("b", switched.current().id());
+        assertEquals(0, switched.positionMillis());
+        assertEquals(t0 + 1500, switched.trackStartAtServerMs());
+        assertEquals(0, switched.switchAtServerMs());
+        assertNull(switched.switchToTrackId());
+        assertTrue(switched.queue().isEmpty());
+        assertEquals(cut, switched.streamCutSeq(), "promotion happens inside the same stream");
+        assertTrue(switched.timelineSeq() > pending.timelineSeq());
+        verify(library, never()).recordPlay(any());
+    }
+
+    @Test
+    void skipTwiceBeforeSwitchDropsIntermediateTrack() throws Exception {
+        Track a = local("a", 10_000);
+        Track b = local("b", 10_000);
+        Track c = local("c", 10_000);
+        tracks.put("a", a);
+        tracks.put("b", b);
+        tracks.put("c", c);
+
+        long t0 = clock.get();
+        player.enqueue(a, InsertMode.NORMAL);
+        awaitReady("a");
+        player.enqueue(b, InsertMode.NORMAL);
+        player.enqueue(c, InsertMode.NORMAL);
+
+        player.skip();
+        assertEquals("b", player.state().switchToTrackId());
+
+        clock.set(t0 + 300);
+        player.skip();
+        PlayerState pending = player.state();
+        assertEquals("c", pending.switchToTrackId());
+        assertEquals(t0 + 1800, pending.switchAtServerMs());
+        assertEquals(1, pending.queue().size());
+        assertEquals("c", pending.queue().get(0).track().id(), "the skipped target is dropped");
+        assertEquals("a@1700", offsetTrack(player.broadcastAt(t0 + 1700)));
+        assertEquals("c@0", offsetTrack(player.broadcastAt(t0 + 1800)));
+
+        clock.set(t0 + 1800);
+        player.tick();
+        PlayerState switched = player.state();
+        assertEquals("c", switched.current().id());
+        assertEquals(0, switched.positionMillis());
+        assertTrue(switched.queue().isEmpty());
+    }
+
+    @Test
+    void pauseCancelsScheduledSwitchAndResumeKeepsTargetQueued() throws Exception {
+        Track a = local("a", 10_000);
+        Track b = local("b", 10_000);
+        tracks.put("a", a);
+        tracks.put("b", b);
+
+        long t0 = clock.get();
+        player.enqueue(a, InsertMode.NORMAL);
+        awaitReady("a");
+        player.enqueue(b, InsertMode.NORMAL);
+        player.skip();
+        long cutWithPending = player.state().streamCutSeq();
+
+        clock.set(t0 + 500);
+        player.pause();
+        PlayerState paused = player.state();
+        assertFalse(paused.playing());
+        assertEquals(500, paused.positionMillis());
+        assertEquals(0, paused.switchAtServerMs());
+        assertNull(paused.switchToTrackId());
+        assertEquals(1, paused.queue().size(), "the pending target returns to plain queue duty");
+        assertEquals("b", paused.queue().get(0).track().id());
+        assertTrue(paused.streamCutSeq() > cutWithPending, "pause resets the live buffer");
+        assertNull(player.broadcastAt(t0 + 600));
+
+        player.play();
+        assertTrue(player.state().playing());
+        assertEquals("a@700", offsetTrack(player.broadcastAt(t0 + 700)));
+
+        clock.set(t0 + 2500);
+        player.tick();
+        PlayerState resumed = player.state();
+        assertEquals("a", resumed.current().id());
+        assertEquals(2500, resumed.positionMillis());
+        assertEquals("b", resumed.queue().get(0).track().id());
+    }
+
+    @Test
+    void queueEditsDoNotRedefineTimelineOrCutBroadcast() throws Exception {
+        Track a = local("a", 10_000);
+        Track b = local("b", 10_000);
+        Track c = local("c", 10_000);
         tracks.put("a", a);
         tracks.put("b", b);
         tracks.put("c", c);
@@ -285,35 +423,135 @@ class PlayerServiceTest {
         player.enqueue(a, InsertMode.NORMAL);
         awaitReady("a");
         player.enqueue(b, InsertMode.NORMAL);
-        long epoch = player.state().radioEpoch();
-
-        clock.addAndGet(1_000);
-        player.tick();
-        PlayerState advanced = awaitReady("b");
-        assertEquals(epoch, advanced.radioEpoch(), "natural advance must not interrupt radio");
-
-        player.seek(advanced.playToken(), 500);
-        long afterSeek = player.state().radioEpoch();
-        assertTrue(afterSeek > epoch);
-
-        player.pause();
-        long afterPause = player.state().radioEpoch();
-        assertTrue(afterPause > afterSeek);
-
-        player.play();
-        long afterPlay = player.state().radioEpoch();
-        assertTrue(afterPlay > afterPause);
-
         player.enqueue(c, InsertMode.NORMAL);
-        long afterEnqueue = player.state().radioEpoch();
-        assertTrue(afterEnqueue > afterPlay);
+        long seq = player.state().timelineSeq();
+        long cut = player.state().streamCutSeq();
+
+        player.moveQueue(0, 1);
+        assertEquals(seq, player.state().timelineSeq());
+        assertEquals(cut, player.state().streamCutSeq());
+
+        QueueEntry first = player.state().queue().get(0);
+        player.remove(first.entryId());
+        assertEquals(seq, player.state().timelineSeq());
+        assertEquals(cut, player.state().streamCutSeq());
+
+        player.clearQueue();
+        assertEquals(seq, player.state().timelineSeq());
+        assertEquals(cut, player.state().streamCutSeq());
+
+        // Manual timeline moves are the things that bump/cut.
+        player.seek(1000);
+        PlayerState sought = player.state();
+        assertTrue(sought.timelineSeq() > seq);
+        assertTrue(sought.streamCutSeq() > cut);
+        assertEquals(1000, sought.positionMillis());
+        assertEquals(clock.get() - 1000, sought.trackStartAtServerMs());
+    }
+
+    @Test
+    void playNowSchedulesAheadAndKeepsExistingQueue() throws Exception {
+        Track a = local("a", 10_000);
+        Track b = local("b", 10_000);
+        Track c = local("c", 10_000);
+        tracks.put("a", a);
+        tracks.put("b", b);
+        tracks.put("c", c);
+
+        long t0 = clock.get();
+        player.enqueue(a, InsertMode.NORMAL);
+        awaitReady("a");
+        player.enqueue(b, InsertMode.NORMAL);
+        long cut = player.state().streamCutSeq();
+
+        player.playNow(c);
+        PlayerState pending = player.state();
+        assertEquals("a", pending.current().id());
+        assertEquals("c", pending.switchToTrackId());
+        assertEquals(t0 + 1500, pending.switchAtServerMs());
+        assertEquals(2, pending.queue().size());
+        assertEquals("c", pending.queue().get(0).track().id());
+        assertEquals("b", pending.queue().get(1).track().id());
+        assertEquals(cut, pending.streamCutSeq());
+        assertEquals("c@0", offsetTrack(player.broadcastAt(t0 + 1500)));
+
+        clock.set(t0 + 1500);
+        player.tick();
+        PlayerState switched = player.state();
+        assertEquals("c", switched.current().id());
+        assertEquals(0, switched.positionMillis());
+        assertEquals(1, switched.queue().size());
+        assertEquals("b", switched.queue().get(0).track().id());
+    }
+
+    @Test
+    void removingPendingTargetCancelsScheduledSwitch() throws Exception {
+        Track a = local("a", 10_000);
+        Track b = local("b", 10_000);
+        tracks.put("a", a);
+        tracks.put("b", b);
+
+        long t0 = clock.get();
+        player.enqueue(a, InsertMode.NORMAL);
+        awaitReady("a");
+        player.enqueue(b, InsertMode.NORMAL);
+        player.skip();
+        long seqWithPending = player.state().timelineSeq();
+        long cut = player.state().streamCutSeq();
+        String targetId = player.state().queue().get(0).entryId();
+
+        player.remove(targetId);
+        PlayerState state = player.state();
+        assertEquals("a", state.current().id());
+        assertEquals(0, state.switchAtServerMs());
+        assertNull(state.switchToTrackId());
+        assertTrue(state.queue().isEmpty());
+        assertTrue(state.timelineSeq() > seqWithPending);
+        assertEquals(cut, state.streamCutSeq());
+        assertEquals("a@2000", offsetTrack(player.broadcastAt(t0 + 2000)));
+    }
+
+    @Test
+    void skipToUnreadyTrackStartsImmediatelyAndCutsStream() throws Exception {
+        Track a = local("a", 10_000);
+        Track r = remote("r");
+        tracks.put("a", a);
+        tracks.put("r", r);
+
+        player.enqueue(a, InsertMode.NORMAL);
+        awaitReady("a");
+        player.enqueue(r, InsertMode.NORMAL);
+        long cut = player.state().streamCutSeq();
 
         player.skip();
-        long afterSkip = player.state().radioEpoch();
-        assertTrue(afterSkip > afterEnqueue);
+        PlayerState started = player.state();
+        assertTrue(started.streamCutSeq() > cut, "fallback switch must drop buffered audio");
+        assertEquals("r", started.current().id());
+        assertTrue(started.buffering());
+        PlayerState ready = awaitReady("r");
+        assertFalse(ready.radioReady());
+        assertNull(player.broadcastAt(clock.get()));
+    }
 
-        player.stop();
-        assertTrue(player.state().radioEpoch() > afterSkip);
+    @Test
+    void broadcastChainStopsAtUnreadyQueuedTrack() throws Exception {
+        Track a = local("a", 1000);
+        Track b = local("b", 2000);
+        Track r = remote("r");
+        tracks.put("a", a);
+        tracks.put("b", b);
+        tracks.put("r", r);
+
+        long t0 = clock.get();
+        player.enqueue(a, InsertMode.NORMAL);
+        awaitReady("a");
+        player.enqueue(b, InsertMode.NORMAL);
+        player.enqueue(r, InsertMode.NORMAL);
+
+        assertEquals("a@500", offsetTrack(player.broadcastAt(t0 + 500)));
+        assertEquals("b@0", offsetTrack(player.broadcastAt(t0 + 1000)));
+        assertEquals("b@1500", offsetTrack(player.broadcastAt(t0 + 2500)));
+        assertNull(player.broadcastAt(t0 + 3000), "never skip an unready track in the chain");
     }
 
     @Test
@@ -324,7 +562,7 @@ class PlayerServiceTest {
         player.enqueue(remote, InsertMode.NORMAL);
         PlayerState ready = awaitReady("r1");
         assertFalse(ready.radioReady());
-        assertNull(player.radioPlan());
+        assertNull(player.broadcastAt(clock.get()));
     }
 
     @Test

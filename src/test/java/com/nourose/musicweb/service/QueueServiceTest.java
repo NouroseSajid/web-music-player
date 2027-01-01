@@ -93,4 +93,38 @@ class QueueServiceTest {
         assertFalse(queue.remove("missing"));
         assertEquals(0, queue.size());
     }
+
+    @Test
+    void peekNextMirrorsNextWithoutConsuming() {
+        QueueService queue = new QueueService();
+        assertNull(queue.peekNext());
+
+        queue.enqueue(track("normal"), InsertMode.NORMAL);
+        queue.enqueue(track("next"), InsertMode.NEXT);
+
+        assertEquals("next", queue.peekNext().track().id());
+        assertEquals("next", queue.peekNext().track().id());
+        assertEquals(2, queue.size());
+        assertEquals("next", queue.next().track().id());
+        assertEquals("normal", queue.peekNext().track().id());
+    }
+
+    @Test
+    void takeRemovesEntryByIdFromEitherTier() {
+        QueueService queue = new QueueService();
+        queue.enqueue(track("next"), InsertMode.NEXT);
+        queue.enqueue(track("a"), InsertMode.NORMAL);
+        queue.enqueue(track("b"), InsertMode.NORMAL);
+        List<QueueEntry> entries = queue.snapshot();
+
+        QueueEntry taken = queue.take(entries.get(2).entryId());
+        assertEquals("b", taken.track().id());
+        assertEquals(entries.get(2).entryId(), queue.current().entryId());
+        assertEquals(List.of("next", "a"), ids(queue.peek(5)));
+
+        assertNull(queue.take(null));
+        assertNull(queue.take("missing"));
+        assertEquals(entries.get(0).entryId(), queue.take(entries.get(0).entryId()).entryId());
+        assertEquals(List.of("a"), ids(queue.peek(5)));
+    }
 }

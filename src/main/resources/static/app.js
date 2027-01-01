@@ -46,7 +46,8 @@ let library = { tracks: [], playlists: [] };
 let downloadProgress = {};
 let state = { current: null, playing: false, playToken: null, queue: [],
   positionMillis: 0, durationMillis: 0, updatedAt: Date.now(), buffering: false, seekable: false,
-  radioReady: false, radioEpoch: 0 };
+  radioReady: false, timelineSeq: 0, trackStartAtServerMs: 0, switchAtServerMs: 0,
+  switchToTrackId: null, streamCutSeq: 0 };
 let control = { role: 'SLAVE', serverNow: Date.now(), keyConfigured: false };
 let loadedAudioId = null;
 /** Play token of the track actually loaded in activeAudio (null while handing off). */
@@ -70,10 +71,11 @@ let lastHiddenResumeAt = 0;
 let hiddenResumeAttempts = 0;
 /** True while activeAudio plays the continuous /api/radio stream. */
 let radioActive = false;
-let radioEpochLoaded = null;
+/** streamCutSeq of the server broadcast this radio connection is attached to. */
+let radioCutLoaded = null;
 let radioNonce = 0;
 let radioReconnectTimer = null;
-let radioFailedEpoch = null;
+let radioFailedCut = null;
 let radioRetryNotBefore = 0;
 let tearingDownRadio = false;
 // Position is extrapolated from a monotonic clock, not wall-clock time, so a
@@ -651,9 +653,13 @@ function audioForCurrent() {
 
 // ---- Continuous radio stream ---------------------------------------------
 
+function streamCut() {
+  return state.streamCutSeq ?? 0;
+}
+
 function canUseRadio() {
   if (!state || !state.playing || state.buffering || !state.current || !state.radioReady) return false;
-  if (radioFailedEpoch !== null && radioFailedEpoch === state.radioEpoch
+  if (radioFailedCut !== null && radioFailedCut === streamCut()
       && Date.now() < radioRetryNotBefore) return false;
   return true;
 }
@@ -671,7 +677,7 @@ function cancelRadioReconnect() {
 function stopRadio() {
   cancelRadioReconnect();
   radioActive = false;
-  radioEpochLoaded = null;
+  radioCutLoaded = null;
   loadedAudioId = null;
   loadedToken = null;
   tearingDownRadio = true;
@@ -707,19 +713,23 @@ function startRadio() {
   audio.volume = userVolume;
   radioNonce += 1;
   audio.pause();
-  audio.src = `/api/radio?epoch=${encodeURIComponent(state.radioEpoch ?? 0)}&n=${radioNonce}`;
+  // The server fans every connection out of one shared broadcast, so the
+  // stream URL carries no track/epoch: it stays open across skips and natural
+  // track changes. It is only reopened when the server cuts the broadcast
+  // (pause/resume, seek, stop, immediate fallback), signalled by streamCutSeq.
+  audio.src = `/api/radio?n=${radioNonce}`;
   audio.load();
   radioActive = true;
-  radioEpochLoaded = state.radioEpoch ?? 0;
-  radioFailedEpoch = null;
+  radioCutLoaded = streamCut();
+  radioFailedCut = null;
   radioRetryNotBefore = 0;
   loadedAudioId = null;
   loadedToken = null;
   handoff = null;
   needPositionFix = false;
   setTimeout(() => { suppressAudioEvents = false; switchingTrack = false; }, 1000);
-  console.log('[music] radio stream starting epoch=%s track=%s',
-    state.radioEpoch, state.current?.id);
+  console.log('[music] radio stream starting cut=%s track=%s switchAt=%s',
+    radioCutLoaded, state.current?.id, state.switchAtServerMs || 0);
   tryPlay(true);
   updateMediaSession();
 }
@@ -729,8 +739,8 @@ function scheduleRadioReconnect(delay = 400) {
   radioReconnectTimer = setTimeout(async () => {
     radioReconnectTimer = null;
     if (!radioActive) return;
-    // The stream's planned queue ran out (or the song ended mid-handoff).
-    // Re-read the authoritative state so we rejoin at the right live spot.
+    // The shared stream closed (server restart, idle timeout or network drop).
+    // Re-read the authoritative state and rejoin at the live edge.
     try {
       const next = await api('/api/state', {}, 'GET');
       if ((next.updatedAt || 0) >= (state.updatedAt || 0)) setState(next);
@@ -986,11 +996,13 @@ function renderPlayer() {
     loadedToken = state.playToken;
   }
 
-  // Radio mode: one uninterrupted /api/radio stream plays across song
-  // boundaries. Only a new radioEpoch (manual play/pause/seek/skip/queue edit)
-  // reopens it; natural track changes keep playing the same stream.
-  if (radioFailedEpoch !== null && radioFailedEpoch !== state.radioEpoch) {
-    radioFailedEpoch = null;
+  // Radio mode: one shared /api/radio broadcast plays across song boundaries.
+  // Natural track changes, scheduled skips and queue edits keep the same
+  // connection; only a server-side broadcast cut (pause/resume, seek, stop,
+  // immediate fallback) changes streamCutSeq and warrants reopening at the
+  // live edge.
+  if (radioFailedCut !== null && radioFailedCut !== streamCut()) {
+    radioFailedCut = null;
     radioRetryNotBefore = 0;
   }
   const radioWanted = canUseRadio();
@@ -998,7 +1010,7 @@ function renderPlayer() {
   if (radioActive) {
     if (!track) {
       stopRadio();
-    } else if (radioEpochLoaded !== state.radioEpoch) {
+    } else if (radioCutLoaded !== streamCut()) {
       if (radioWanted) {
         startRadio();
         radioRestarted = true;
@@ -1091,14 +1103,15 @@ function renderPlayer() {
 
   const cur = audioForCurrent();
   if (radioActive) {
-    const live = !radioRestarted && radioEpochLoaded === state.radioEpoch && state.playing
+    const live = !radioRestarted && radioCutLoaded === streamCut() && state.playing
       && !state.buffering && state.radioReady && !!state.current;
     if (live && cur.ended) {
-      // The stream's planned songs ran out while the station kept going (or
-      // the next track was still withholding); rejoin at the live position.
+      // The server closed the shared stream; reconnect and rejoin live.
       scheduleRadioReconnect(400);
     } else if (live && cur.paused && !localPaused) {
       tryPlay();
+    } else if (!live && radioRestarted) {
+      // startRadio() already kicked off play() for the fresh connection.
     } else if (!state.playing && !state.buffering && !cur.paused) {
       cur.pause();
     }
@@ -1611,8 +1624,8 @@ function onPlay(event) {
     updateMediaSession();
     if (!state.playing) {
       // Master pressed native play after a pause; listeners cannot start the
-      // station. Stop the stale live buffer and let the server's new epoch
-      // reopen the stream at the live position.
+      // station. Stop the stale live buffer; the server bumps streamCutSeq
+      // when it resumes and the client reopens the stream at the live position.
       audioForCurrent().pause();
       if (isMaster()) api('/api/player/play', { clientId }).catch(console.error);
     }
@@ -1722,10 +1735,12 @@ for (const el of [audio, audioNext]) {
   el.addEventListener('error', () => {
     if (radioActive && el === activeAudio) {
       if (tearingDownRadio) return;
+      // Ignore stale error events from a source that has already been replaced.
+      if (!el.error) return;
       // Radio stream failed (server error, network, missing cache file). Fall
-      // back to per-track playback for this epoch and retry radio periodically.
-      console.log('[music] radio stream error; falling back to per-track playback');
-      radioFailedEpoch = state.radioEpoch ?? 0;
+      // back to per-track playback for this broadcast cut and retry radio later.
+      console.log('[music] radio stream error (%s); falling back to per-track playback', el.error.code);
+      radioFailedCut = streamCut();
       radioRetryNotBefore = Date.now() + 15000;
       stopRadio();
       renderPlayer();
@@ -1860,20 +1875,28 @@ stream.addEventListener('state', event => {
 });
 stream.addEventListener('position', event => {
   const p = JSON.parse(event.data);
-  // Ignore stale position events from a previous track/token.
+  // Ignore stale position events from a previous track/token or an older
+  // timeline snapshot (e.g. a tick published just before a seek/skip).
   if (p.playToken && state.playToken && p.playToken !== state.playToken) return;
   if (p.currentId && state.current && p.currentId !== state.current.id) return;
+  if (typeof p.updatedAt === 'number' && p.updatedAt < (state.updatedAt || 0)) return;
+  if (typeof p.timelineSeq === 'number' && p.timelineSeq < (state.timelineSeq || 0)) return;
   const previousPosition = state.positionMillis || 0;
   const previousUpdatedAt = state.updatedAt || Date.now();
   state.playing = !!p.playing;
   state.buffering = !!p.buffering;
   state.seekable = !!p.seekable;
-  state.positionMillis = p.positionMillis || 0;
+  if (typeof p.radioReady === 'boolean') state.radioReady = p.radioReady;
+  if (typeof p.positionMillis === 'number') state.positionMillis = p.positionMillis;
   state.durationMillis = p.durationMillis || state.durationMillis || 0;
   state.updatedAt = p.updatedAt || Date.now();
+  if (typeof p.timelineSeq === 'number') state.timelineSeq = p.timelineSeq;
+  if (typeof p.streamCutSeq === 'number') state.streamCutSeq = p.streamCutSeq;
+  if (typeof p.trackStartAtServerMs === 'number') state.trackStartAtServerMs = p.trackStartAtServerMs;
+  if (typeof p.switchAtServerMs === 'number') state.switchAtServerMs = p.switchAtServerMs;
+  if ('switchToTrackId' in p) state.switchToTrackId = p.switchToTrackId || null;
   stateReceivedAt = performance.now(); // critical: serverPosition() uses this baseline
-  const expected = previousPosition + Math.max(0, (state.updatedAt || Date.now()) - previousUpdatedAt);
-  const jumped = Math.abs((state.positionMillis || 0) - expected) > 3000;
+  const jumped = Math.abs((state.positionMillis || 0) - (previousPosition + Math.max(0, state.updatedAt - previousUpdatedAt))) > 3000;
   renderProgress();
   if (jumped) { cancelCrossfade(); if (!isMaster()) correctPosition(true); }
 });

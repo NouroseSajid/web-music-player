@@ -51,6 +51,42 @@ public final class QueueService {
         return entry;
     }
 
+    /** The entry {@link #next()} would return, without consuming it. */
+    public synchronized QueueEntry peekNext() {
+        return priority.isEmpty() ? normal.peek() : priority.peek();
+    }
+
+    /** Removes a specific entry from either tier and marks it as the current one. */
+    public synchronized QueueEntry take(String entryId) {
+        if (entryId == null) {
+            return null;
+        }
+        QueueEntry found = null;
+        for (QueueEntry entry : priority) {
+            if (entry.entryId().equals(entryId)) {
+                found = entry;
+                break;
+            }
+        }
+        if (found != null) {
+            priority.remove(found);
+        } else {
+            for (QueueEntry entry : normal) {
+                if (entry.entryId().equals(entryId)) {
+                    found = entry;
+                    break;
+                }
+            }
+            if (found != null) {
+                normal.remove(found);
+            }
+        }
+        if (found != null) {
+            current = found;
+        }
+        return found;
+    }
+
     public synchronized QueueEntry current() {
         return current;
     }

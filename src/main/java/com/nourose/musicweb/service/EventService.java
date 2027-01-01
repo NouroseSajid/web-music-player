@@ -87,18 +87,30 @@ public class EventService {
         }
     }
 
-    /** Lightweight position sync (no queue payload). Latest-wins/coalesced. */
+    /**
+     * Lightweight position sync (no queue payload). Latest-wins/coalesced.
+     * Carries the authoritative timeline anchors (same field names as the
+     * full state snapshot) so clients can extrapolate position and spot a
+     * scheduled skip without waiting for the next full state event.
+     */
     public void publishPosition(PlayerState state) {
-        java.util.Map<String, Object> payload = java.util.Map.of(
-                "currentId", state.current() == null ? "" : state.current().id(),
-                "playToken", state.playToken() == null ? "" : state.playToken(),
-                "playing", state.playing(),
-                "buffering", state.buffering(),
-                "seekable", state.seekable(),
-                "positionMillis", state.positionMillis(),
-                "durationMillis", state.durationMillis(),
-                "updatedAt", state.updatedAt()
-        );
+        java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("currentId", state.current() == null ? "" : state.current().id());
+        payload.put("playToken", state.playToken() == null ? "" : state.playToken());
+        payload.put("playing", state.playing());
+        payload.put("buffering", state.buffering());
+        payload.put("seekable", state.seekable());
+        payload.put("radioReady", state.radioReady());
+        payload.put("positionMillis", state.positionMillis());
+        payload.put("durationMillis", state.durationMillis());
+        payload.put("updatedAt", state.updatedAt());
+        payload.put("serverNow", state.updatedAt());
+        payload.put("timelineSeq", state.timelineSeq());
+        payload.put("seq", state.timelineSeq());
+        payload.put("trackStartAtServerMs", state.trackStartAtServerMs());
+        payload.put("switchAtServerMs", state.switchAtServerMs());
+        payload.put("switchToTrackId", state.switchToTrackId());
+        payload.put("streamCutSeq", state.streamCutSeq());
         OutMsg msg = new OutMsg("position", payload, false);
         for (SseEmitter emitter : emitters) {
             enqueue(emitter, msg, true);
